@@ -1,0 +1,325 @@
+"""أوامر البوت وأزراره. يرد فقط على MY_CHAT_ID ويتجاهل أي شخص آخر."""
+
+import io
+import logging
+from datetime import datetime, timedelta
+
+from aiogram import Bot, F, Router
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import CallbackQuery, ErrorEvent, Message
+from pypdf import PdfReader
+
+from bot import keyboards, texts
+from core import agent, analytics, db, llm, nudge, progress
+from core.settings import settings
+
+logger = logging.getLogger(__name__)
+
+router = Router()
+router.message.filter(F.from_user.id == settings.my_chat_id)
+router.callback_query.filter(F.from_user.id == settings.my_chat_id)
+
+
+def _now() -> datetime:
+    return datetime.now(settings.tz)
+
+
+def _fmt_time(value: str | None) -> str:
+    return (value or "07:00")[:5]
+
+
+async def send_today_lesson(bot: Bot, chat_id: int) -> None:
+    """إرسال أول درس pending في الكورس النشط. تستخدمها /today والجدولة اليومية.
+
+    درس واحد كحد أقصى في اليوم: لو فيه تفاعل مسجّل اليوم (بدأ/خلص/تخطّى)
+    ما نرسل درساً ثانياً حتى لو المستخدم كرر /today.
+    """
+    settings_row = await db.get_settings_row()
+    course_id = settings_row.get("active_course_id")
+    if not course_id:
+        await bot.send_message(chat_id, texts.NO_ACTIVE_COURSE)
+        return
+
+    today = _now().date()
+    if await progress.already_engaged_today(course_id, today):
+        await bot.send_message(chat_id, texts.ALREADY_ENGAGED_TODAY)
+        return
+
+    lesson = await db.get_next_pending_lesson(course_id)
+    if lesson is None:
+        await bot.send_message(chat_id, texts.COURSE_FINISHED)
+        return
+
+    streak_row = await db.get_streak_row()
+    text = texts.DAILY_LESSON.format(
+        lesson_no=lesson["lesson_no"],
+        title=lesson["title"],
+        minutes=lesson["minutes"],
+        url=lesson["url"],
+        streak=db.effective_streak(streak_row, today),
+    )
+    await bot.send_message(chat_id, text, reply_markup=keyboards.lesson_kb(lesson["id"]))
+    await db.set_progress(lesson["id"], {"sent_at": _now().isoformat()})
+    await nudge.schedule_nudges(lesson["id"])
+
+
+async def send_quiz_question(bot: Bot, lesson_id: int) -> None:
+    """يرسل سؤال التحقق. تستدعيها المهمة المجدولة بعد started_at + minutes + 5."""
+    lesson = await db.get_lesson(lesson_id)
+    if lesson is None or not lesson.get("check_question"):
+        return
+    await bot.send_message(settings.my_chat_id, texts.QUIZ_QUESTION.format(question=lesson["check_question"]))
+
+
+async def _handle_quiz_answer(message: Message, lesson: dict) -> None:
+    try:
+        result = await llm.grade(lesson["check_question"], lesson["answer_key"], message.text)
+        is_correct = bool(result.get("is_correct"))
+        feedback = result.get("feedback") or texts.GENERIC_ERROR
+        await db.set_progress(lesson["id"], {
+            "answer_text": message.text,
+            "is_correct": is_correct,
+            "status": "done",
+            "completed_at": _now().isoformat(),
+        })
+        await message.answer(feedback)
+    except llm.LlmError:
+        logger.exception("فشل تصحيح إجابة الدرس id=%s بكل مزودي LLM", lesson["id"])
+        await db.set_progress(lesson["id"], {
+            "answer_text": message.text,
+            "is_correct": None,
+            "status": "done",
+            "completed_at": _now().isoformat(),
+        })
+        await message.answer(texts.QUIZ_GRADE_UNAVAILABLE)
+    await db.register_activity(_now().date())
+
+
+async def _extract_document_text(message: Message) -> tuple[str, str] | None:
+    """يرجع (نوع_الملف, النص المستخرج) أو None لو النوع غير مدعوم."""
+    doc = message.document
+    file = await message.bot.get_file(doc.file_id)
+    buf = io.BytesIO()
+    await message.bot.download_file(file.file_path, destination=buf)
+    buf.seek(0)
+
+    name = (doc.file_name or "").lower()
+    if doc.mime_type == "application/pdf" or name.endswith(".pdf"):
+        reader = PdfReader(buf)
+        text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        return "pdf", text.strip()
+    if doc.mime_type == "text/plain" or name.endswith(".txt"):
+        return "txt", buf.read().decode("utf-8", errors="replace").strip()
+    return None
+
+
+async def _handle_submission(message: Message, is_photo: bool) -> None:
+    settings_row = await db.get_settings_row()
+    course_id = settings_row.get("active_course_id")
+    lesson = await db.get_current_started_lesson(course_id) if course_id else None
+    if lesson is None:
+        await message.answer(texts.SUBMISSION_NO_ACTIVE_LESSON)
+        return
+
+    if not is_photo:
+        extracted = await _extract_document_text(message)
+        if extracted is None:
+            await message.answer(texts.SUBMISSION_UNSUPPORTED)
+            return
+        file_type, text = extracted
+
+    await message.answer(texts.SUBMISSION_RECEIVED)
+
+    try:
+        if is_photo:
+            file_id = message.photo[-1].file_id
+            file = await message.bot.get_file(file_id)
+            buf = io.BytesIO()
+            await message.bot.download_file(file.file_path, destination=buf)
+            result = await llm.verify_image(buf.getvalue(), "image/jpeg", lesson["title"], lesson["concept"])
+            verified = bool(result.get("verified"))
+            feedback = result.get("feedback") or texts.GENERIC_ERROR
+        else:
+            file_id = message.document.file_id
+            result = await llm.grade(lesson["check_question"], lesson["answer_key"], text)
+            verified = bool(result.get("is_correct"))
+            feedback = result.get("feedback") or texts.GENERIC_ERROR
+    except llm.LlmError:
+        logger.exception("فشل مراجعة التسليم لدرس id=%s", lesson["id"])
+        await message.answer(texts.SUBMISSION_ERROR)
+        return
+
+    await db.create_submission(
+        lesson_id=lesson["id"],
+        file_type="photo" if is_photo else file_type,
+        telegram_file_id=file_id,
+        extracted_text=None if is_photo else text,
+        is_verified=verified,
+        feedback=feedback,
+    )
+    await message.answer(feedback)
+
+    if verified:
+        await db.set_progress(lesson["id"], {
+            "status": "done",
+            "is_correct": True,
+            "completed_at": _now().isoformat(),
+        })
+        await db.cancel_pending_jobs("quiz", lesson["id"])
+        await db.register_activity(_now().date())
+
+
+# ---------- الأوامر ----------
+
+@router.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    settings_row = await db.get_settings_row()
+    await message.answer(texts.START.format(reminder_time=_fmt_time(settings_row.get("reminder_time"))))
+
+
+@router.message(Command("today"))
+async def cmd_today(message: Message) -> None:
+    await send_today_lesson(message.bot, message.chat.id)
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message) -> None:
+    await message.answer(await agent.build_stats_text())
+
+
+@router.message(Command("insights"))
+async def cmd_insights(message: Message) -> None:
+    await message.answer(await analytics.build_insights_text())
+
+
+@router.message(Command("pause"))
+async def cmd_pause(message: Message, command: CommandObject) -> None:
+    try:
+        days = int((command.args or "").strip())
+        if days < 1:
+            raise ValueError
+    except ValueError:
+        await message.answer(texts.PAUSE_USAGE)
+        return
+
+    until = _now().date() + timedelta(days=days)
+    await db.update_settings({"paused_until": until.isoformat()})
+    await message.answer(texts.PAUSE_OK.format(date=until.isoformat()))
+
+
+# ---------- الأزرار ----------
+
+@router.callback_query(F.data.startswith("lesson_started:"))
+async def cb_lesson_started(callback: CallbackQuery) -> None:
+    lesson_id = int(callback.data.split(":")[1])
+    lesson = await db.get_lesson(lesson_id)
+    prog = await db.get_progress(lesson_id)
+    started_at = _now()
+    await db.set_progress(lesson_id, {"status": "started", "started_at": started_at.isoformat()})
+    await db.register_activity(started_at.date())
+    await nudge.cancel_nudges(lesson_id)
+    await analytics.log_lesson_response(
+        lesson_id, prog.get("sent_at") if prog else None, started_at, "started",
+    )
+
+    if lesson and lesson.get("check_question"):
+        fire_at = started_at + timedelta(minutes=(lesson["minutes"] or 0) + 5)
+        await db.create_scheduled_job(fire_at=fire_at, job_type="quiz", payload={"lesson_id": lesson_id})
+
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer(texts.STARTED_OK)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("lesson_skip:"))
+async def cb_lesson_skip(callback: CallbackQuery) -> None:
+    lesson_id = int(callback.data.split(":")[1])
+    await nudge.cancel_nudges(lesson_id)
+    await callback.message.edit_reply_markup(reply_markup=keyboards.skip_reason_kb(lesson_id))
+    await callback.message.answer(texts.SKIP_ASK_REASON)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("skip_reason:"))
+async def cb_skip_reason(callback: CallbackQuery) -> None:
+    _, lesson_id_str, reason = callback.data.split(":")
+    lesson_id = int(lesson_id_str)
+    now = _now()
+    prog = await db.get_progress(lesson_id)
+    await db.set_progress(lesson_id, {"status": "skipped", "skip_reason": reason, "skipped_at": now.isoformat()})
+    await analytics.log_lesson_response(
+        lesson_id, prog.get("sent_at") if prog else None, now, "skipped", skip_reason=reason,
+    )
+
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer(texts.SKIP_REPLIES[reason])
+
+    lesson = await db.get_lesson(lesson_id)
+    course_id = lesson["course_id"] if lesson else None
+    source = await progress.offer_survival_question(settings.my_chat_id, course_id, lesson_id) if course_id else None
+    if source:
+        await callback.message.answer(texts.SURVIVAL_OFFER.format(question=source["check_question"]))
+
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("nudge_defer:"))
+async def cb_nudge_defer(callback: CallbackQuery) -> None:
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer(texts.NUDGE_DEFER_OK)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("agent_confirm:"))
+async def cb_agent_confirm(callback: CallbackQuery) -> None:
+    confirmed = callback.data.split(":")[1] == "yes"
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await agent.handle_confirm(callback.bot, callback.message.chat.id, confirmed)
+    await callback.answer()
+
+
+# ---------- الرسائل الحرة والملفات ----------
+
+@router.message(F.photo)
+async def on_photo(message: Message) -> None:
+    await _handle_submission(message, is_photo=True)
+
+
+@router.message(F.document)
+async def on_document(message: Message) -> None:
+    await _handle_submission(message, is_photo=False)
+
+
+@router.message(F.text)
+async def on_free_text(message: Message) -> None:
+    if progress.get_pending_survival(settings.my_chat_id) is not None:
+        feedback = await progress.resolve_survival_answer(settings.my_chat_id, message.text)
+        reply = f"{feedback}\n\n{texts.SURVIVAL_THANKS}" if feedback else texts.SURVIVAL_THANKS
+        await message.answer(reply)
+        return
+
+    settings_row = await db.get_settings_row()
+    course_id = settings_row.get("active_course_id")
+    lesson = await db.get_awaiting_quiz_lesson(course_id, _now()) if course_id else None
+
+    if lesson is not None:
+        await _handle_quiz_answer(message, lesson)
+        return
+
+    await agent.handle_message(message.bot, message.chat.id, message.text)
+
+
+# ---------- الأخطاء ----------
+
+@router.errors()
+async def on_error(event: ErrorEvent) -> None:
+    logger.exception("خطأ غير معالج أثناء التعامل مع تحديث", exc_info=event.exception)
+    try:
+        update = event.update
+        if update.message:
+            await update.message.answer(texts.GENERIC_ERROR)
+        elif update.callback_query:
+            await update.callback_query.answer()
+            await update.callback_query.message.answer(texts.GENERIC_ERROR)
+    except Exception:
+        logger.exception("فشل إبلاغ المستخدم بالخطأ")

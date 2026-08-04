@@ -1,0 +1,343 @@
+"""طبقة الوصول لقاعدة البيانات: Supabase عبر PostgREST.
+
+كل استدعاء خارجي يمر عبر _execute التي تسجّل الخطأ وترفع DbError موحّد.
+"""
+
+import logging
+from datetime import date, datetime, timedelta
+
+from postgrest import AsyncPostgrestClient
+from postgrest.exceptions import APIError
+
+from core.settings import settings
+
+logger = logging.getLogger(__name__)
+
+_client: AsyncPostgrestClient | None = None
+
+
+class DbError(Exception):
+    """فشل استدعاء لقاعدة البيانات (التفاصيل في اللوق)."""
+
+
+def get_client() -> AsyncPostgrestClient:
+    global _client
+    if _client is None:
+        _client = AsyncPostgrestClient(
+            f"{settings.supabase_url}/rest/v1",
+            headers={
+                "apikey": settings.supabase_key,
+                "Authorization": f"Bearer {settings.supabase_key}",
+            },
+        )
+    return _client
+
+
+async def close() -> None:
+    global _client
+    if _client is not None:
+        await _client.aclose()
+        _client = None
+
+
+async def _execute(query, op: str):
+    try:
+        return await query.execute()
+    except APIError as exc:
+        logger.error("خطأ من PostgREST في العملية %s: %s", op, exc)
+        raise DbError(op) from exc
+    except Exception as exc:
+        logger.error("خطأ اتصال في العملية %s: %s", op, exc)
+        raise DbError(op) from exc
+
+
+# ---------- settings ----------
+
+async def get_settings_row() -> dict:
+    res = await _execute(
+        get_client().from_("settings").select("*").eq("id", 1).single(),
+        "get_settings_row",
+    )
+    return res.data
+
+
+async def update_settings(fields: dict) -> None:
+    await _execute(
+        get_client().from_("settings").update(fields).eq("id", 1),
+        "update_settings",
+    )
+
+
+# ---------- streaks ----------
+
+async def get_streak_row() -> dict:
+    res = await _execute(
+        get_client().from_("streaks").select("*").eq("id", 1).single(),
+        "get_streak_row",
+    )
+    return res.data
+
+
+async def register_activity(today: date) -> dict:
+    """تسجيل يوم نشاط: يزيد الستريك أو يعيده حسب آخر يوم نشاط."""
+    row = await get_streak_row()
+    last = date.fromisoformat(row["last_active_date"]) if row["last_active_date"] else None
+    if last == today:
+        return row
+
+    current = row["current_streak"] + 1 if last == today - timedelta(days=1) else 1
+    fields = {
+        "current_streak": current,
+        "longest_streak": max(row["longest_streak"], current),
+        "last_active_date": today.isoformat(),
+    }
+    await _execute(
+        get_client().from_("streaks").update(fields).eq("id", 1),
+        "register_activity",
+    )
+    row.update(fields)
+    return row
+
+
+def effective_streak(row: dict, today: date) -> int:
+    """القيمة المعروضة: صفر إذا انقطع النشاط أكثر من يوم."""
+    if not row["last_active_date"]:
+        return 0
+    last = date.fromisoformat(row["last_active_date"])
+    return row["current_streak"] if last >= today - timedelta(days=1) else 0
+
+
+# ---------- courses & lessons ----------
+
+async def get_course(course_id: int) -> dict:
+    res = await _execute(
+        get_client().from_("courses").select("*").eq("id", course_id).single(),
+        "get_course",
+    )
+    return res.data
+
+
+async def get_lessons_with_progress(course_id: int) -> list[dict]:
+    res = await _execute(
+        get_client()
+        .from_("lessons")
+        .select("*, progress(status, sent_at, started_at, completed_at, skipped_at, answer_text)")
+        .eq("course_id", course_id)
+        .order("lesson_no"),
+        "get_lessons_with_progress",
+    )
+    return res.data
+
+
+def lesson_status(lesson: dict) -> str:
+    prog = lesson.get("progress") or []
+    return prog[0]["status"] if prog else "pending"
+
+
+async def get_next_pending_lesson(course_id: int) -> dict | None:
+    for lesson in await get_lessons_with_progress(course_id):
+        if lesson_status(lesson) == "pending":
+            return lesson
+    return None
+
+
+async def get_lesson(lesson_id: int) -> dict | None:
+    res = await _execute(
+        get_client().from_("lessons").select("*").eq("id", lesson_id).maybe_single(),
+        "get_lesson",
+    )
+    return res.data
+
+
+async def get_current_started_lesson(course_id: int) -> dict | None:
+    """آخر درس status=started (الأحدث حسب started_at) — تستخدمه تسليمات الملفات."""
+    started = [
+        lesson for lesson in await get_lessons_with_progress(course_id)
+        if lesson_status(lesson) == "started"
+    ]
+    if not started:
+        return None
+    return max(started, key=lambda lesson: lesson["progress"][0]["started_at"])
+
+
+async def get_awaiting_quiz_lesson(course_id: int, now: datetime) -> dict | None:
+    """درس status=started، سؤاله جاء وقته (started_at + minutes + 5) وما جاوب عليه بعد."""
+    for lesson in await get_lessons_with_progress(course_id):
+        if lesson_status(lesson) != "started":
+            continue
+        prog = lesson["progress"][0]
+        if prog.get("answer_text"):
+            continue
+        started_at = prog.get("started_at")
+        if not started_at:
+            continue
+        due_at = datetime.fromisoformat(started_at) + timedelta(minutes=(lesson["minutes"] or 0) + 5)
+        if now >= due_at:
+            return lesson
+    return None
+
+
+# ---------- progress ----------
+
+async def get_progress(lesson_id: int) -> dict | None:
+    res = await _execute(
+        get_client().from_("progress").select("*").eq("lesson_id", lesson_id).maybe_single(),
+        "get_progress",
+    )
+    return res.data
+
+
+async def set_progress(lesson_id: int, fields: dict) -> None:
+    payload = {"lesson_id": lesson_id, **fields}
+    await _execute(
+        get_client().from_("progress").upsert(payload, on_conflict="lesson_id"),
+        "set_progress",
+    )
+
+
+# ---------- scheduled_jobs ----------
+
+async def create_scheduled_job(fire_at: datetime, job_type: str, payload: dict) -> dict:
+    res = await _execute(
+        get_client().from_("scheduled_jobs").insert(
+            {"fire_at": fire_at.isoformat(), "type": job_type, "payload": payload}
+        ),
+        "create_scheduled_job",
+    )
+    return res.data[0]
+
+
+async def get_due_jobs(now: datetime) -> list[dict]:
+    res = await _execute(
+        get_client()
+        .from_("scheduled_jobs")
+        .select("*")
+        .eq("done", False)
+        .lte("fire_at", now.isoformat())
+        .order("fire_at"),
+        "get_due_jobs",
+    )
+    return res.data
+
+
+async def mark_job_done(job_id: int) -> None:
+    await _execute(
+        get_client().from_("scheduled_jobs").update({"done": True}).eq("id", job_id),
+        "mark_job_done",
+    )
+
+
+async def cancel_pending_jobs(job_type: str, lesson_id: int) -> None:
+    """يمسح المهام المعلّقة (nudge/quiz) لدرس معيّن — تُستخدم عند تفاعل المستخدم."""
+    await _execute(
+        get_client()
+        .from_("scheduled_jobs")
+        .delete()
+        .eq("type", job_type)
+        .eq("done", False)
+        .filter("payload->>lesson_id", "eq", str(lesson_id)),
+        "cancel_pending_jobs",
+    )
+
+
+async def any_nudge_fired(lesson_id: int) -> bool:
+    """هل سبق وأُرسل نداء تصعيد واحد على الأقل لهذا الدرس؟ (تستخدمها analytics)."""
+    res = await _execute(
+        get_client()
+        .from_("scheduled_jobs")
+        .select("id")
+        .eq("type", "nudge")
+        .eq("done", True)
+        .filter("payload->>lesson_id", "eq", str(lesson_id))
+        .limit(1),
+        "any_nudge_fired",
+    )
+    return len(res.data) > 0
+
+
+# ---------- submissions ----------
+
+async def create_submission(
+    lesson_id: int,
+    file_type: str,
+    telegram_file_id: str | None,
+    extracted_text: str | None,
+    is_verified: bool | None,
+    feedback: str | None,
+) -> dict:
+    res = await _execute(
+        get_client().from_("submissions").insert({
+            "lesson_id": lesson_id,
+            "file_type": file_type,
+            "telegram_file_id": telegram_file_id,
+            "extracted_text": extracted_text,
+            "is_verified": is_verified,
+            "feedback": feedback,
+        }),
+        "create_submission",
+    )
+    return res.data[0]
+
+
+# ---------- courses (يستخدمها agent.py لتبديل الكورس) ----------
+
+async def list_courses() -> list[dict]:
+    res = await _execute(
+        get_client().from_("courses").select("*").order("name"),
+        "list_courses",
+    )
+    return res.data
+
+
+async def find_courses_by_name(name: str) -> list[dict]:
+    res = await _execute(
+        get_client().from_("courses").select("*").ilike("name", f"%{name}%"),
+        "find_courses_by_name",
+    )
+    return res.data
+
+
+# ---------- استيراد الكورسات (يستخدمها scripts/import_course.py) ----------
+
+async def upsert_course(name: str) -> dict:
+    res = await _execute(
+        get_client().from_("courses").upsert({"name": name, "active": True}, on_conflict="name"),
+        "upsert_course",
+    )
+    return res.data[0]
+
+
+async def upsert_lessons(rows: list[dict]) -> None:
+    await _execute(
+        get_client().from_("lessons").upsert(rows, on_conflict="course_id,lesson_no"),
+        "upsert_lessons",
+    )
+
+
+async def init_progress(lesson_ids: list[int]) -> None:
+    """إنشاء صفوف progress بحالة pending، مع تجاهل الدروس الموجودة مسبقاً."""
+    payload = [{"lesson_id": lid, "status": "pending"} for lid in lesson_ids]
+    await _execute(
+        get_client()
+        .from_("progress")
+        .upsert(payload, on_conflict="lesson_id", ignore_duplicates=True),
+        "init_progress",
+    )
+
+
+# ---------- analytics_log (المرحلة 3) ----------
+
+async def upsert_analytics_log(day: date, fields: dict) -> None:
+    payload = {"date": day.isoformat(), **fields}
+    await _execute(
+        get_client().from_("analytics_log").upsert(payload, on_conflict="date"),
+        "upsert_analytics_log",
+    )
+
+
+async def get_analytics_log(since: date | None = None) -> list[dict]:
+    query = get_client().from_("analytics_log").select("*").order("date")
+    if since is not None:
+        query = query.gte("date", since.isoformat())
+    res = await _execute(query, "get_analytics_log")
+    return res.data

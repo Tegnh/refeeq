@@ -121,7 +121,7 @@ async def get_lessons_with_progress(course_id: int) -> list[dict]:
     res = await _execute(
         get_client()
         .from_("lessons")
-        .select("*, progress(status, sent_at, started_at, completed_at, skipped_at, answer_text)")
+        .select("*, progress(status, sent_at, started_at, completed_at, skipped_at, answer_text, is_correct)")
         .eq("course_id", course_id)
         .order("lesson_no"),
         "get_lessons_with_progress",
@@ -299,6 +299,13 @@ async def find_courses_by_name(name: str) -> list[dict]:
 
 # ---------- استيعاب الملفات كمصدر كورس (core/ingest.py) ----------
 
+async def update_course(course_id: int, fields: dict) -> None:
+    await _execute(
+        get_client().from_("courses").update(fields).eq("id", course_id),
+        "update_course",
+    )
+
+
 async def create_course(name: str) -> dict:
     """ينشئ كورساً جديداً (بدون upsert — يفشل لو الاسم مكرر، والمستدعي يعالج DbError)."""
     res = await _execute(
@@ -375,6 +382,34 @@ async def get_analytics_log(since: date | None = None) -> list[dict]:
 
 
 # ---------- تقويم Google (المرحلة 5 — core/calendar.py) ----------
+
+async def list_calendar_events(since: datetime, until: datetime) -> list[dict]:
+    res = await _execute(
+        get_client()
+        .from_("calendar_events")
+        .select("*")
+        .gte("start_at", since.isoformat())
+        .lte("start_at", until.isoformat())
+        .order("start_at"),
+        "list_calendar_events",
+    )
+    return res.data
+
+
+async def find_calendar_event_by_lesson(lesson_id: int) -> dict | None:
+    """يبحث عن حدث مرتبط بدرس معيّن (linked_type='lesson') — تستخدمها core/mentor.py
+    لتفادي جدولة مراجعة مكررة لنفس المفهوم الضعيف."""
+    res = await _execute(
+        get_client()
+        .from_("calendar_events")
+        .select("*")
+        .eq("linked_type", "lesson")
+        .eq("linked_id", lesson_id)
+        .limit(1),
+        "find_calendar_event_by_lesson",
+    )
+    return res.data[0] if res.data else None
+
 
 async def create_calendar_event_row(
     google_event_id: str,

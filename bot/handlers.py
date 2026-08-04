@@ -10,7 +10,7 @@ from aiogram.types import CallbackQuery, ErrorEvent, Message
 from pypdf import PdfReader
 
 from bot import keyboards, texts
-from core import agent, analytics, db, goals, ingest, llm, nudge, progress
+from core import agent, analytics, db, goals, ingest, llm, nudge, progress, reports
 from core.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -212,6 +212,11 @@ async def cmd_goals(message: Message) -> None:
     await message.answer(await goals.build_goals_tree_text())
 
 
+@router.message(Command("dashboard"))
+async def cmd_dashboard(message: Message) -> None:
+    await message.answer(await reports.build_dashboard_text())
+
+
 # ---------- الأزرار ----------
 # كل callback_data بصيغة "entity:action:id" (id لو موجود). كل معالج يستدعي
 # callback.answer() أول شيء عشان يوقف مؤشر التحميل فوراً، ثم يعطّل أزرار
@@ -347,6 +352,27 @@ async def cb_goal_checkin(callback: CallbackQuery) -> None:
     result = await goals.apply_checkin(goal_id, delta)
     pct_text = f"{result['pct']}%" if result["pct"] is not None else "—"
     await callback.message.answer(texts.GOALS_CHECKIN_DONE.format(pct=pct_text))
+
+
+@router.callback_query(F.data.startswith("mentor:"))
+async def cb_mentor_course(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=None)
+
+    _, decision, course_id_str = callback.data.split(":")
+    course_id = int(course_id_str)
+
+    if decision == "continue":
+        await callback.message.answer(texts.MENTOR_COURSE_CONTINUE)
+        await send_today_lesson(callback.bot, callback.message.chat.id)
+    elif decision == "reduce":
+        await callback.message.answer(texts.MENTOR_COURSE_REDUCE)
+    elif decision == "close":
+        await db.update_course(course_id, {"active": False})
+        settings_row = await db.get_settings_row()
+        if settings_row.get("active_course_id") == course_id:
+            await db.update_settings({"active_course_id": None})
+        await callback.message.answer(texts.MENTOR_COURSE_CLOSED)
 
 
 @router.callback_query()

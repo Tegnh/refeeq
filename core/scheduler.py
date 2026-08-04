@@ -19,6 +19,10 @@ JOB_ID = "daily_lesson"
 POLLER_JOB_ID = "scheduled_jobs_poller"
 WEEKLY_REPORT_JOB_ID = "weekly_report"
 GOAL_CHECKIN_JOB_ID = "goal_checkin"
+MONTHLY_REPORT_JOB_ID = "monthly_report"
+QUARTERLY_REPORT_JOB_ID = "quarterly_report"
+ANNUAL_REPORT_JOB_ID = "annual_report"
+MENTOR_CHECK_JOB_ID = "mentor_check"
 RETRY_MINUTES = 10
 POLL_SECONDS = 60
 
@@ -140,6 +144,70 @@ def start_goal_checkin(bot: Bot) -> None:
     scheduler.add_job(
         _run, "cron", day_of_week="fri", hour=18, minute=0,
         id=GOAL_CHECKIN_JOB_ID, replace_existing=True,
+    )
+
+
+def start_monthly_report(bot: Bot) -> None:
+    """يجدول التقرير الشهري آخر يوم بكل شهر الساعة 20:30 بتوقيت TIMEZONE."""
+    async def _run() -> None:
+        try:
+            from core import reports
+
+            await reports.build_monthly_report(bot)
+        except Exception:
+            logger.exception("فشل إرسال التقرير الشهري")
+
+    scheduler.add_job(
+        _run, "cron", day="last", hour=20, minute=30,
+        id=MONTHLY_REPORT_JOB_ID, replace_existing=True,
+    )
+
+
+def start_quarterly_report(bot: Bot) -> None:
+    """يجدول التقرير الربعي آخر يوم بمارس/يونيو/سبتمبر/ديسمبر الساعة 20:45."""
+    async def _run() -> None:
+        try:
+            from core import reports
+
+            await reports.build_quarterly_report(bot)
+        except Exception:
+            logger.exception("فشل إرسال التقرير الربعي")
+
+    scheduler.add_job(
+        _run, "cron", month="3,6,9,12", day="last", hour=20, minute=45,
+        id=QUARTERLY_REPORT_JOB_ID, replace_existing=True,
+    )
+
+
+def start_annual_report(bot: Bot) -> None:
+    """يجدول التقرير السنوي 31 ديسمبر الساعة 21:00."""
+    async def _run() -> None:
+        try:
+            from core import reports
+
+            await reports.build_annual_report(bot)
+        except Exception:
+            logger.exception("فشل إرسال التقرير السنوي")
+
+    scheduler.add_job(
+        _run, "cron", month=12, day=31, hour=21, minute=0,
+        id=ANNUAL_REPORT_JOB_ID, replace_existing=True,
+    )
+
+
+def start_mentor_check(bot: Bot) -> None:
+    """يجدول فحص المرشد الأسبوعي كل سبت الساعة 10:00 بتوقيت TIMEZONE."""
+    async def _run() -> None:
+        try:
+            from core import mentor
+
+            await mentor.run_weekly_check(bot)
+        except Exception:
+            logger.exception("فشل فحص المرشد الأسبوعي")
+
+    scheduler.add_job(
+        _run, "cron", day_of_week="sat", hour=10, minute=0,
+        id=MENTOR_CHECK_JOB_ID, replace_existing=True,
     )
 
 

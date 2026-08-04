@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 TYPE_LABEL = {"annual": "سنوي", "quarterly": "ربعي", "monthly": "شهري"}
 _PARENT_TYPE = {"quarterly": "annual", "monthly": "quarterly"}
+LAGGING_THRESHOLD_PCT = 20  # فرق (متوقع - فعلي) أكبر من هذا يُعتبر تأخّراً حقيقياً
 
 
 def _annual_period(today: date) -> tuple[date, date]:
@@ -40,6 +41,12 @@ def _monthly_period(today: date) -> tuple[date, date]:
 
 
 _PERIOD_FN = {"annual": _annual_period, "quarterly": _quarterly_period, "monthly": _monthly_period}
+
+
+def quarter_bounds(for_date: date) -> tuple[date, date]:
+    """بداية ونهاية الربع اللي يقع فيه for_date — تستخدمها core/reports.py لمقارنة
+    الربع الحالي بالسابق."""
+    return _quarterly_period(for_date)
 
 
 async def _find_parent_goal(goal_type: str, period_start: date, period_end: date) -> dict | None:
@@ -142,6 +149,43 @@ async def build_goals_tree_text() -> str:
         await _render(root, 0)
 
     return texts.GOALS_TREE_HEADER + "\n" + "\n".join(lines)
+
+
+def expected_progress_pct(goal: dict) -> float:
+    """النسبة المتوقعة لو التقدم كان خطياً حسب الوقت المنقضي من فترة الهدف.
+    تُقارَن بـ goal_progress_pct الفعلي لاكتشاف الأهداف المتأخرة (core/mentor.py،
+    core/reports.py — التقرير الربعي)."""
+    start = date.fromisoformat(goal["period_start"])
+    end = date.fromisoformat(goal["period_end"])
+    today = datetime.now(settings.tz).date()
+    total_days = (end - start).days or 1
+    elapsed = max(0, min((today - start).days, total_days))
+    return round(100 * elapsed / total_days)
+
+
+async def goal_catchup_plan(goal: dict) -> dict | None:
+    """خطة تعويض ملموسة: كم متبقي، كم يوم باقي، وكم يلزم بالأسبوع للّحاق.
+    يرجع None لو الهدف بدون أي وحدة قياس (لا كورس مرتبط ولا target_metric)."""
+    today = datetime.now(settings.tz).date()
+    period_end = date.fromisoformat(goal["period_end"])
+    days_left = max((period_end - today).days, 0)
+
+    links = await db.get_goal_links(goal["id"])
+    course_link = next((link for link in links if link["linked_type"] == "course"), None)
+    if course_link:
+        lessons = await db.get_lessons_with_progress(course_link["linked_id"])
+        remaining = sum(1 for lesson in lessons if db.lesson_status(lesson) != "done")
+        unit = "درس"
+    elif goal.get("target_metric"):
+        remaining_raw = max(float(goal["target_metric"]) - float(goal.get("current_value") or 0), 0)
+        remaining = int(remaining_raw) if remaining_raw == int(remaining_raw) else round(remaining_raw, 1)
+        unit = "وحدة"
+    else:
+        return None
+
+    weeks_left = max(days_left / 7, 1 / 7)
+    pace_per_week = round(remaining / weeks_left, 1) if remaining else 0
+    return {"remaining": remaining, "days_left": days_left, "pace_per_week": pace_per_week, "unit": unit}
 
 
 async def list_checkin_candidates() -> list[dict]:

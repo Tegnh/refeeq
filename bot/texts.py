@@ -24,6 +24,10 @@ BTN_CHECKIN_PLUS1 = "+1"
 BTN_CHECKIN_PLUS5 = "+5"
 BTN_CHECKIN_NONE = "ما تقدّمت"
 
+BTN_COURSE_CONTINUE = "نكمله"
+BTN_COURSE_REDUCE = "نقلّص الوتيرة"
+BTN_COURSE_CLOSE = "نغلقه"
+
 # ---------- أوامر ----------
 
 START = (
@@ -36,6 +40,7 @@ START = (
     "/insights — نظرة على نمطك (أوقات ردّك، أكثر يوم تتخطى فيه)\n"
     "/pause 3 — وقّف التذكير 3 أيام مثلاً\n"
     "/goals — شجرة أهدافك (سنوي/ربعي/شهري) مع نسبة كل واحد\n"
+    "/dashboard — بطاقة سريعة: الكورس، الستريك، أقرب أحداثك، وأهدافك الربعية\n"
     "\n"
     "وتقدر تكلمني عادي بكلامك: \"أجّل التذكير الساعة 8\"، \"عندي دورة الأربعاء الساعة "
     "7 مساءً\"، \"هدفي الربعي أخلّص كورس رياضيات\"، وأفهم عليك."
@@ -188,3 +193,49 @@ GOALS_CHECKIN_INTRO = "كيف تقدّم أهدافك هالأسبوع؟ 🎯"
 GOALS_CHECKIN_PROMPT = "\"{title}\" — وصلت {current}/{target}. كم تقدّمت هالأسبوع؟"
 GOALS_CHECKIN_DONE = "تمام، سجّلت. تقدّمك الحين: {pct}%."
 GOALS_CHECKIN_NONE_OK = "ولا يهمك، الأسبوع الجاي بإذن الله 💪"
+
+# ---------- التقارير الدورية (core/reports.py) ----------
+
+MONTHLY_REPORT_HEADER = "📅 التقرير الشهري — {course_name} ({month})"
+MONTHLY_REPORT_FALLBACK = "هذا شهرك بالأرقام، بالتفصيل بالملف المرفق. استمر 💪"
+
+QUARTERLY_REPORT_HEADER = "📆 التقرير الربعي — {quarter}"
+QUARTERLY_REPORT_FALLBACK = "هذا ربعك بالأرقام، بالتفصيل بالملف المرفق."
+
+ANNUAL_REPORT_HEADER = "🗓️ التقرير السنوي — {year}"
+ANNUAL_REPORT_FALLBACK = "هذي سنتك بالأرقام، بالتفصيل بالملف المرفق."
+
+# ---------- /dashboard ----------
+
+DASHBOARD = (
+    "📊 لوحتك:\n"
+    "\n"
+    "{course_line}\n"
+    "🔥 الستريك: {streak}\n"
+    "\n"
+    "أقرب 3 أحداث بالتقويم:\n{events_lines}\n"
+    "\n"
+    "أهدافك الربعية:\n{goals_lines}"
+)
+DASHBOARD_COURSE = "📚 {name}: {pct}% مكتمل"
+DASHBOARD_NO_COURSE = "📚 ما فيه كورس نشط حالياً."
+DASHBOARD_NO_EVENTS = "  ما فيه أحداث قادمة."
+DASHBOARD_CALENDAR_UNAVAILABLE = "  تقويم Google ما مربوط."
+DASHBOARD_NO_GOALS = "  ما فيه أهداف ربعية نشطة."
+
+# ---------- طبقة المرشد (core/mentor.py) ----------
+
+MENTOR_GOAL_LAGGING = (
+    "⚠️ هدفك \"{title}\" متأخر: وصلت {actual}% بس المفروض تكون عند {expected}% حسب "
+    "الوقت اللي مضى من الفترة. باقي {remaining} {unit} خلال {days_left} يوم — "
+    "يعني تحتاج وتيرة ~{pace} بالأسبوع عشان تلحق."
+)
+MENTOR_WEAK_CONCEPT = (
+    "لاحظت إنك أخطأت بمفهوم \"{concept}\" في {count} دروس. أجدولك مراجعة سريعة "
+    "(20 دقيقة) بكرة الساعة 7 مساءً؟"
+)
+MENTOR_SKIP_PATTERN = "لاحظت إنك تخطّيت {count} من أصل {total} أيام تخطّي كانت يوم {weekday}. تحب تعدّل جدولك ليوم {weekday}؟"
+MENTOR_STALLED_COURSE = "كورس \"{course}\" ما فيه أي تفاعل من {days} يوم. نكمله، نقلّص الوتيرة، أو نغلقه؟"
+MENTOR_COURSE_CONTINUE = "يلا نكمل 💪"
+MENTOR_COURSE_REDUCE = "تمام، قول لي كم دقيقة تبي للدرس وأضبطها."
+MENTOR_COURSE_CLOSED = "تم إغلاق الكورس. تقدر تبدأ كورس جديد أي وقت (ارفع ملف أو استخدم سكربت الاستيراد)."

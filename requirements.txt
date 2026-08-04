@@ -10,3 +10,4 @@ PyMuPDF>=1.24,<2
 google-api-python-client>=2.100,<3
 google-auth-oauthlib>=1.2,<2
 google-auth-httplib2>=0.2,<1
+reportlab>=4.0,<5

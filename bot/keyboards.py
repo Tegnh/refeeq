@@ -62,6 +62,18 @@ def goal_checkin_kb(goal_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def mentor_course_kb(course_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=texts.BTN_COURSE_CONTINUE, callback_data=f"mentor:continue:{course_id}"),
+                InlineKeyboardButton(text=texts.BTN_COURSE_REDUCE, callback_data=f"mentor:reduce:{course_id}"),
+                InlineKeyboardButton(text=texts.BTN_COURSE_CLOSE, callback_data=f"mentor:close:{course_id}"),
+            ]
+        ]
+    )
+
+
 def course_plan_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[

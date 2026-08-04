@@ -173,6 +173,13 @@ async def handle_message(bot: Bot, chat_id: int, text: str) -> None:
     await bot.send_message(chat_id, confirmation_text)
 
 
+def stage_confirm(chat_id: int, action: str, params: dict) -> None:
+    """يسجّل أمراً بانتظار تأكيد المستخدم بزرّي [نعم]/[لا]، بنفس آلية handle_message.
+    تستخدمها core/mentor.py لما تقترح جدولة حدث تقويم — أي إنشاء بالتقويم يمرّ من
+    نفس مسار التأكيد الإجباري بغض النظر عن مصدر الاقتراح."""
+    _pending[chat_id] = {"action": action, "params": params}
+
+
 async def handle_confirm(bot: Bot, chat_id: int, confirmed: bool) -> None:
     pending = _pending.pop(chat_id, None)
     if pending is None:
@@ -237,6 +244,8 @@ async def apply_action(bot: Bot, action: str, params: dict) -> str:
             schedule=params["schedule"],
             duration_minutes=int(params.get("duration_minutes") or 60),
             repeat=params.get("repeat", "none"),
+            linked_type=params.get("linked_type", "manual"),
+            linked_id=params.get("linked_id"),
         )
         return _format_events_created(events)
 

@@ -10,7 +10,7 @@ from aiogram.types import CallbackQuery, ErrorEvent, Message
 from pypdf import PdfReader
 
 from bot import keyboards, texts
-from core import agent, analytics, db, llm, nudge, progress
+from core import agent, analytics, db, goals, ingest, llm, nudge, progress
 from core.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -113,14 +113,14 @@ async def _extract_document_text(message: Message) -> tuple[str, str] | None:
     return None
 
 
-async def _handle_submission(message: Message, is_photo: bool) -> None:
+async def _find_submission_lesson() -> dict | None:
+    """الدرس status=started الحالي، إن وجد — يحدّد هل الملف الوارد تسليم أو مصدر كورس جديد."""
     settings_row = await db.get_settings_row()
     course_id = settings_row.get("active_course_id")
-    lesson = await db.get_current_started_lesson(course_id) if course_id else None
-    if lesson is None:
-        await message.answer(texts.SUBMISSION_NO_ACTIVE_LESSON)
-        return
+    return await db.get_current_started_lesson(course_id) if course_id else None
 
+
+async def _handle_submission(message: Message, lesson: dict, is_photo: bool) -> None:
     if not is_photo:
         extracted = await _extract_document_text(message)
         if extracted is None:
@@ -207,11 +207,22 @@ async def cmd_pause(message: Message, command: CommandObject) -> None:
     await message.answer(texts.PAUSE_OK.format(date=until.isoformat()))
 
 
-# ---------- الأزرار ----------
+@router.message(Command("goals"))
+async def cmd_goals(message: Message) -> None:
+    await message.answer(await goals.build_goals_tree_text())
 
-@router.callback_query(F.data.startswith("lesson_started:"))
+
+# ---------- الأزرار ----------
+# كل callback_data بصيغة "entity:action:id" (id لو موجود). كل معالج يستدعي
+# callback.answer() أول شيء عشان يوقف مؤشر التحميل فوراً، ثم يعطّل أزرار
+# الرسالة (edit_reply_markup) قبل أي معالجة عشان ما تنضغط مرتين.
+
+@router.callback_query(F.data.startswith("lesson:start:"))
 async def cb_lesson_started(callback: CallbackQuery) -> None:
-    lesson_id = int(callback.data.split(":")[1])
+    await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=None)
+
+    lesson_id = int(callback.data.split(":")[2])
     lesson = await db.get_lesson(lesson_id)
     prog = await db.get_progress(lesson_id)
     started_at = _now()
@@ -226,23 +237,24 @@ async def cb_lesson_started(callback: CallbackQuery) -> None:
         fire_at = started_at + timedelta(minutes=(lesson["minutes"] or 0) + 5)
         await db.create_scheduled_job(fire_at=fire_at, job_type="quiz", payload={"lesson_id": lesson_id})
 
-    await callback.message.edit_reply_markup(reply_markup=None)
     await callback.message.answer(texts.STARTED_OK)
-    await callback.answer()
 
 
-@router.callback_query(F.data.startswith("lesson_skip:"))
+@router.callback_query(F.data.startswith("lesson:skip:"))
 async def cb_lesson_skip(callback: CallbackQuery) -> None:
-    lesson_id = int(callback.data.split(":")[1])
+    await callback.answer()
+    lesson_id = int(callback.data.split(":")[2])
     await nudge.cancel_nudges(lesson_id)
     await callback.message.edit_reply_markup(reply_markup=keyboards.skip_reason_kb(lesson_id))
     await callback.message.answer(texts.SKIP_ASK_REASON)
-    await callback.answer()
 
 
-@router.callback_query(F.data.startswith("skip_reason:"))
+@router.callback_query(F.data.startswith("lesson:skipreason:"))
 async def cb_skip_reason(callback: CallbackQuery) -> None:
-    _, lesson_id_str, reason = callback.data.split(":")
+    await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=None)
+
+    _, _, lesson_id_str, reason = callback.data.split(":")
     lesson_id = int(lesson_id_str)
     now = _now()
     prog = await db.get_progress(lesson_id)
@@ -251,7 +263,6 @@ async def cb_skip_reason(callback: CallbackQuery) -> None:
         lesson_id, prog.get("sent_at") if prog else None, now, "skipped", skip_reason=reason,
     )
 
-    await callback.message.edit_reply_markup(reply_markup=None)
     await callback.message.answer(texts.SKIP_REPLIES[reason])
 
     lesson = await db.get_lesson(lesson_id)
@@ -260,34 +271,109 @@ async def cb_skip_reason(callback: CallbackQuery) -> None:
     if source:
         await callback.message.answer(texts.SURVIVAL_OFFER.format(question=source["check_question"]))
 
-    await callback.answer()
 
-
-@router.callback_query(F.data.startswith("nudge_defer:"))
+@router.callback_query(F.data.startswith("nudge:defer:"))
 async def cb_nudge_defer(callback: CallbackQuery) -> None:
+    await callback.answer()
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.message.answer(texts.NUDGE_DEFER_OK)
-    await callback.answer()
 
 
-@router.callback_query(F.data.startswith("agent_confirm:"))
+@router.callback_query(F.data.startswith("agent:confirm:"))
 async def cb_agent_confirm(callback: CallbackQuery) -> None:
-    confirmed = callback.data.split(":")[1] == "yes"
-    await callback.message.edit_reply_markup(reply_markup=None)
-    await agent.handle_confirm(callback.bot, callback.message.chat.id, confirmed)
     await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=None)
+    confirmed = callback.data.split(":")[2] == "yes"
+    await agent.handle_confirm(callback.bot, callback.message.chat.id, confirmed)
+
+
+@router.callback_query(F.data == "course:approve")
+async def cb_course_approve(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=None)
+    chat_id = callback.message.chat.id
+
+    try:
+        result = await ingest.approve_plan(chat_id)
+    except db.DbError:
+        await callback.message.answer(texts.INGEST_APPROVE_ERROR)
+        return
+
+    if result is None:
+        await callback.message.answer(texts.INGEST_NO_PENDING)
+        return
+
+    await callback.message.answer(texts.INGEST_APPROVED.format(name=result["name"], count=result["count"]))
+    await send_today_lesson(callback.bot, chat_id)
+
+
+@router.callback_query(F.data == "course:edit")
+async def cb_course_edit(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=None)
+    chat_id = callback.message.chat.id
+
+    if await ingest.request_edit(chat_id):
+        await callback.message.answer(texts.INGEST_ASK_EDIT_NOTE)
+    else:
+        await callback.message.answer(texts.INGEST_NO_PENDING)
+
+
+@router.callback_query(F.data == "course:cancel")
+async def cb_course_cancel(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=None)
+    chat_id = callback.message.chat.id
+
+    if ingest.cancel_plan(chat_id):
+        await callback.message.answer(texts.INGEST_CANCELLED)
+    else:
+        await callback.message.answer(texts.INGEST_NO_PENDING)
+
+
+@router.callback_query(F.data.startswith("goal:checkin:"))
+async def cb_goal_checkin(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=None)
+
+    _, _, goal_id_str, delta_str = callback.data.split(":")
+    goal_id = int(goal_id_str)
+    delta = float(delta_str)
+
+    if delta == 0:
+        await callback.message.answer(texts.GOALS_CHECKIN_NONE_OK)
+        return
+
+    result = await goals.apply_checkin(goal_id, delta)
+    pct_text = f"{result['pct']}%" if result["pct"] is not None else "—"
+    await callback.message.answer(texts.GOALS_CHECKIN_DONE.format(pct=pct_text))
+
+
+@router.callback_query()
+async def cb_unknown(callback: CallbackQuery) -> None:
+    """آخر معالج مسجّل: أي callback_data ما طابق نمطاً معروفاً أعلاه ينتهي هنا."""
+    logger.warning("callback_data غير معروف من chat_id=%s: %r", callback.from_user.id, callback.data)
+    await callback.answer(texts.CALLBACK_UNKNOWN, show_alert=True)
 
 
 # ---------- الرسائل الحرة والملفات ----------
 
 @router.message(F.photo)
 async def on_photo(message: Message) -> None:
-    await _handle_submission(message, is_photo=True)
+    lesson = await _find_submission_lesson()
+    if lesson is not None:
+        await _handle_submission(message, lesson, is_photo=True)
+    else:
+        await ingest.handle_file(message, is_photo=True)
 
 
 @router.message(F.document)
 async def on_document(message: Message) -> None:
-    await _handle_submission(message, is_photo=False)
+    lesson = await _find_submission_lesson()
+    if lesson is not None:
+        await _handle_submission(message, lesson, is_photo=False)
+    else:
+        await ingest.handle_file(message, is_photo=False)
 
 
 @router.message(F.text)
@@ -304,6 +390,12 @@ async def on_free_text(message: Message) -> None:
 
     if lesson is not None:
         await _handle_quiz_answer(message, lesson)
+        return
+
+    if ingest.is_awaiting_edit(message.chat.id):
+        summary = await ingest.apply_edit(message.chat.id, message.text)
+        markup = keyboards.course_plan_kb() if ingest.has_pending_plan(message.chat.id) else None
+        await message.answer(summary, reply_markup=markup)
         return
 
     await agent.handle_message(message.bot, message.chat.id, message.text)

@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 JOB_ID = "daily_lesson"
 POLLER_JOB_ID = "scheduled_jobs_poller"
 WEEKLY_REPORT_JOB_ID = "weekly_report"
+GOAL_CHECKIN_JOB_ID = "goal_checkin"
 RETRY_MINUTES = 10
 POLL_SECONDS = 60
 
@@ -105,6 +106,40 @@ def start_weekly_report(bot: Bot) -> None:
     scheduler.add_job(
         _run, "cron", day_of_week="sun", hour=20, minute=0,
         id=WEEKLY_REPORT_JOB_ID, replace_existing=True,
+    )
+
+
+def start_goal_checkin(bot: Bot) -> None:
+    """يجدول تنبيه check-in الأهداف كل جمعة الساعة 18:00 بتوقيت TIMEZONE.
+
+    يرسل فقط للأهداف اللي تحتاج تحديث يدوي (بدون كورس مرتبط) — الأهداف
+    المرتبطة بكورس تقدمها تلقائي، ما تحتاج سؤال المستخدم.
+    """
+    async def _run() -> None:
+        try:
+            from bot import keyboards, texts
+            from core import goals
+
+            candidates = await goals.list_checkin_candidates()
+            if not candidates:
+                return
+
+            await bot.send_message(settings.my_chat_id, texts.GOALS_CHECKIN_INTRO)
+            for goal in candidates:
+                text = texts.GOALS_CHECKIN_PROMPT.format(
+                    title=goal["title"],
+                    current=goal.get("current_value") or 0,
+                    target=goal.get("target_metric"),
+                )
+                await bot.send_message(
+                    settings.my_chat_id, text, reply_markup=keyboards.goal_checkin_kb(goal["id"]),
+                )
+        except Exception:
+            logger.exception("فشل إرسال تنبيه الأهداف الأسبوعي")
+
+    scheduler.add_job(
+        _run, "cron", day_of_week="fri", hour=18, minute=0,
+        id=GOAL_CHECKIN_JOB_ID, replace_existing=True,
     )
 
 

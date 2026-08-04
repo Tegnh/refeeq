@@ -297,6 +297,37 @@ async def find_courses_by_name(name: str) -> list[dict]:
     return res.data
 
 
+# ---------- استيعاب الملفات كمصدر كورس (core/ingest.py) ----------
+
+async def create_course(name: str) -> dict:
+    """ينشئ كورساً جديداً (بدون upsert — يفشل لو الاسم مكرر، والمستدعي يعالج DbError)."""
+    res = await _execute(
+        get_client().from_("courses").insert({"name": name, "active": True}),
+        "create_course",
+    )
+    return res.data[0]
+
+
+async def create_source(
+    course_id: int,
+    file_type: str,
+    telegram_file_id: str | None,
+    title: str | None,
+    extracted_text: str | None,
+) -> dict:
+    res = await _execute(
+        get_client().from_("sources").insert({
+            "course_id": course_id,
+            "file_type": file_type,
+            "telegram_file_id": telegram_file_id,
+            "title": title,
+            "extracted_text": extracted_text,
+        }),
+        "create_source",
+    )
+    return res.data[0]
+
+
 # ---------- استيراد الكورسات (يستخدمها scripts/import_course.py) ----------
 
 async def upsert_course(name: str) -> dict:
@@ -341,3 +372,102 @@ async def get_analytics_log(since: date | None = None) -> list[dict]:
         query = query.gte("date", since.isoformat())
     res = await _execute(query, "get_analytics_log")
     return res.data
+
+
+# ---------- تقويم Google (المرحلة 5 — core/calendar.py) ----------
+
+async def create_calendar_event_row(
+    google_event_id: str,
+    title: str,
+    start_at: datetime,
+    end_at: datetime,
+    linked_type: str,
+    linked_id: int | None,
+) -> dict:
+    res = await _execute(
+        get_client().from_("calendar_events").insert({
+            "google_event_id": google_event_id,
+            "title": title,
+            "start_at": start_at.isoformat(),
+            "end_at": end_at.isoformat(),
+            "linked_type": linked_type,
+            "linked_id": linked_id,
+        }),
+        "create_calendar_event_row",
+    )
+    return res.data[0]
+
+
+# ---------- الأهداف (المرحلة 5 — core/goals.py) ----------
+
+async def create_goal(
+    title: str,
+    goal_type: str,
+    period_start: date,
+    period_end: date,
+    parent_goal_id: int | None = None,
+    target_metric: float | None = None,
+) -> dict:
+    res = await _execute(
+        get_client().from_("goals").insert({
+            "title": title,
+            "type": goal_type,
+            "period_start": period_start.isoformat(),
+            "period_end": period_end.isoformat(),
+            "parent_goal_id": parent_goal_id,
+            "target_metric": target_metric,
+        }),
+        "create_goal",
+    )
+    return res.data[0]
+
+
+async def get_goal(goal_id: int) -> dict | None:
+    res = await _execute(
+        get_client().from_("goals").select("*").eq("id", goal_id).maybe_single(),
+        "get_goal",
+    )
+    return res.data
+
+
+async def list_goals(status: str | None = "active") -> list[dict]:
+    query = get_client().from_("goals").select("*").order("period_start")
+    if status is not None:
+        query = query.eq("status", status)
+    res = await _execute(query, "list_goals")
+    return res.data
+
+
+async def update_goal(goal_id: int, fields: dict) -> None:
+    await _execute(
+        get_client().from_("goals").update(fields).eq("id", goal_id),
+        "update_goal",
+    )
+
+
+async def create_goal_link(goal_id: int, linked_type: str, linked_id: int) -> dict:
+    res = await _execute(
+        get_client().from_("goal_links").insert({
+            "goal_id": goal_id, "linked_type": linked_type, "linked_id": linked_id,
+        }),
+        "create_goal_link",
+    )
+    return res.data[0]
+
+
+async def get_goal_links(goal_id: int) -> list[dict]:
+    res = await _execute(
+        get_client().from_("goal_links").select("*").eq("goal_id", goal_id),
+        "get_goal_links",
+    )
+    return res.data
+
+
+async def create_checkin(goal_id: int, day: date, progress_delta: float, note: str | None = None) -> dict:
+    res = await _execute(
+        get_client().from_("checkins").insert({
+            "goal_id": goal_id, "date": day.isoformat(), "progress_delta": progress_delta, "note": note,
+        }),
+        "create_checkin",
+    )
+    return res.data[0]

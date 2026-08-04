@@ -7,7 +7,13 @@ from aiogram import Bot, Dispatcher
 
 from bot.handlers import router
 from core import db
-from core.scheduler import schedule_next_send, scheduler, start_job_poller, start_weekly_report
+from core.scheduler import (
+    schedule_next_send,
+    scheduler,
+    start_goal_checkin,
+    start_job_poller,
+    start_weekly_report,
+)
 from core.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -22,6 +28,7 @@ async def main() -> None:
     await schedule_next_send(bot)
     start_job_poller(bot)
     start_weekly_report(bot)
+    start_goal_checkin(bot)
 
     logger.info("رفيق اشتغل — المنطقة الزمنية %s", settings.timezone_name)
     try:

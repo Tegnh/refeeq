@@ -96,3 +96,60 @@ create table if not exists analytics_log (
     skip_reason           text,
     is_survival_day       boolean not null default false
 );
+
+-- المرحلة 4: استيعاب الملفات كمصدر كورس (core/ingest.py)
+create table if not exists sources (
+    id               bigint generated always as identity primary key,
+    course_id        bigint not null references courses (id) on delete cascade,
+    file_type        text not null check (file_type in ('pdf', 'photo', 'md', 'txt')),
+    telegram_file_id text,
+    title            text,
+    extracted_text   text,
+    created_at       timestamptz not null default now()
+);
+
+-- المرحلة 5: تقويم Google (core/calendar.py) — كل حدث ننشئه من البوت يُسجَّل هنا
+-- بالتوازي مع Google نفسه، عشان نعرف مصدره ونربطه بدرس/هدف/جلسة عند الحاجة.
+create table if not exists calendar_events (
+    id              bigint generated always as identity primary key,
+    google_event_id text not null,
+    title           text not null,
+    start_at        timestamptz not null,
+    end_at          timestamptz not null,
+    linked_type     text check (linked_type in ('lesson', 'goal', 'session', 'manual')),
+    linked_id       bigint,
+    created_at      timestamptz not null default now()
+);
+
+-- المرحلة 5: نظام الأهداف (core/goals.py)
+-- تقدم الأهداف المرتبطة بكورس (goal_links.linked_type='course') يُحسب مباشرة
+-- من جدولي lessons/progress وقت العرض (مصدر حقيقة واحد، بلا ازدواج تحديث).
+-- current_value/target_metric يُستخدمان فقط للأهداف اليدوية (بدون كورس مرتبط)
+-- ويتحدّثان عبر checkins.
+create table if not exists goals (
+    id             bigint generated always as identity primary key,
+    title          text not null,
+    type           text not null check (type in ('annual', 'quarterly', 'monthly')),
+    period_start   date not null,
+    period_end     date not null,
+    status         text not null default 'active' check (status in ('active', 'done', 'abandoned')),
+    parent_goal_id bigint references goals (id) on delete set null,
+    target_metric  numeric,
+    current_value  numeric not null default 0,
+    created_at     timestamptz not null default now()
+);
+
+create table if not exists goal_links (
+    id          bigint generated always as identity primary key,
+    goal_id     bigint not null references goals (id) on delete cascade,
+    linked_type text not null check (linked_type in ('course', 'calendar_event')),
+    linked_id   bigint not null
+);
+
+create table if not exists checkins (
+    id             bigint generated always as identity primary key,
+    goal_id        bigint not null references goals (id) on delete cascade,
+    date           date not null,
+    note           text,
+    progress_delta numeric not null default 0
+);

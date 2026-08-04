@@ -12,26 +12,31 @@ from datetime import datetime, timedelta
 from aiogram import Bot
 
 from bot import keyboards, texts
-from core import db, llm
+from core import calendar as gcal
+from core import db, goals, llm
+from core.analytics import AR_WEEKDAYS
 from core.scheduler import schedule_next_send
 from core.settings import settings
 
 logger = logging.getLogger(__name__)
 
 CONFIDENCE_THRESHOLD = 0.6
-MANDATORY_CONFIRM_ACTIONS = {"switch_course"}
+MANDATORY_CONFIRM_ACTIONS = {"switch_course", "create_event", "schedule_study_block"}
 KNOWN_ACTIONS = {
     "set_reminder_time", "set_study_minutes", "pause",
     "switch_course", "show_progress", "reschedule_today",
+    "create_event", "schedule_study_block", "list_upcoming", "create_goal",
 }
+CALENDAR_RANGE_DAYS = {"today": 1, "week": 7, "month": 30}
 
 # chat_id -> {"action": str, "params": dict}
 _pending: dict[int, dict] = {}
 
 SYSTEM_PROMPT = (
-    "أنت جزء من بوت تليجرام اسمه رفيق يتابع درساً يومياً للمستخدم. "
-    "المستخدم يرسل رسالة حرة بالعربي (ممكن تكون عامية سعودية/خليجية). "
-    "افهم نيته وترجمها لأحد الأوامر التالية إن كانت واضحة، وإلا أرجع action=\"unknown\".\n"
+    "أنت جزء من بوت تليجرام اسمه رفيق يتابع درساً يومياً للمستخدم، ويدير له تقويم "
+    "Google وأهدافه الدراسية. المستخدم يرسل رسالة حرة بالعربي (ممكن تكون عامية "
+    "سعودية/خليجية). افهم نيته وترجمها لأحد الأوامر التالية إن كانت واضحة، وإلا أرجع "
+    "action=\"unknown\".\n"
     "\n"
     "الأوامر المتاحة:\n"
     "1. set_reminder_time {\"time\": \"HH:MM\", \"scope\": \"today\"|\"tomorrow\"|\"always\"} "
@@ -41,16 +46,41 @@ SYSTEM_PROMPT = (
     "4. switch_course {\"name\": str} — تغيير الكورس النشط لكورس بهذا الاسم.\n"
     "5. show_progress {} — عرض ملخص التقدم والستريك.\n"
     "6. reschedule_today {\"time\": \"HH:MM\"} — تغيير وقت إرسال الدرس القادم فقط (مرة واحدة).\n"
+    "7. create_event {\"title\": str, \"schedule\": [{\"date\": \"YYYY-MM-DD\", \"time\": \"HH:MM\"}], "
+    "\"duration_minutes\": int, \"repeat\": \"none\"|\"weekly\"} — إنشاء حدث بتقويم Google. "
+    "احسب التواريخ الفعلية بنفسك من \"تاريخ اليوم\" المعطى بالسياق (مثلاً \"الأربعاء الجاي\"). "
+    "لو المستخدم ذكر أكثر من يوم بنفس الرسالة (مثل \"الأربعاء والخميس\")، حط إدخالاً منفصلاً "
+    "بـ schedule لكل يوم بتاريخه الفعلي. لو الحدث يتكرر كل أسبوع خلي repeat=\"weekly\"، ولو مرة "
+    "وحدة خلي repeat=\"none\".\n"
+    "8. schedule_study_block {\"title\": str|null, \"schedule\": [{\"date\": \"YYYY-MM-DD\"}], "
+    "\"time\": \"HH:MM\", \"minutes\": int} — جدولة جلسة مذاكرة متكررة أسبوعياً في يوم أو أكثر "
+    "(نفس فكرة create_event لكن دايماً متكررة، ومخصصة لجلسات المذاكرة).\n"
+    "9. list_upcoming {\"range\": \"today\"|\"week\"|\"month\"} — عرض الأحداث القادمة بالتقويم.\n"
+    "10. create_goal {\"title\": str, \"type\": \"annual\"|\"quarterly\"|\"monthly\", "
+    "\"course_name\": str|null, \"target_metric\": number|null} — إنشاء هدف جديد. لو الهدف "
+    "مرتبط بكورس معيّن اذكر اسمه بـ course_name (يتابع تقدمه تلقائياً من الدروس). لو الهدف "
+    "قياسه رقمي بدون كورس (مثل عدد صفحات أو سور) حط الرقم المستهدف بـ target_metric.\n"
     "\n"
     "أرجع JSON فقط بهذا الشكل بالضبط، بدون أي نص خارجه:\n"
     '{"action": "...", "params": {...}, "confidence": 0.0-1.0, "reply": "..."}\n'
     "\n"
     "قواعد:\n"
     "- \"reply\" جملة أو جملتين بالعربي بنبرة صديق مباشر لا متحمّس، رد طبيعي على كلامه.\n"
+    "- لأوامر create_event و schedule_study_block تحديداً: reply لازم يلخّص كل التفاصيل "
+    "المستخرجة بوضوح (العنوان، اليوم/التاريخ الفعلي، الوقت، المدة، هل متكرر) قبل ما يسأل "
+    "تأكيد — لأنه بيُعرض للمستخدم كسؤال تأكيد قبل الإنشاء الفعلي.\n"
     "- لو الرسالة ما تطابق أي أمر أعلاه، استخدم action=\"unknown\" مع confidence أقل من 0.6 "
     "و reply سؤال توضيح لطيف.\n"
     "- لو مو متأكد تماماً وش يقصد، خلي confidence أقل من 0.6 واجعل reply سؤال تأكيد بدل الافتراض."
 )
+
+
+def _error_text_for(exc: Exception) -> str:
+    if isinstance(exc, gcal.CalendarNotConfigured):
+        return texts.CALENDAR_NOT_CONFIGURED
+    if isinstance(exc, gcal.CalendarError):
+        return texts.CALENDAR_ERROR
+    return texts.GENERIC_ERROR
 
 
 def _parse_time_str(value: str) -> str:
@@ -90,10 +120,13 @@ async def _build_context() -> str:
     settings_row = await db.get_settings_row()
     courses = await db.list_courses()
     course_names = "، ".join(c["name"] for c in courses) or "لا يوجد"
+    now = datetime.now(settings.tz)
     return (
         f"وقت التذكير الحالي: {(settings_row.get('reminder_time') or '07:00')[:5]}\n"
         f"مدة الدراسة الحالية: {settings_row.get('study_minutes')} دقيقة\n"
-        f"الكورسات المتاحة: {course_names}"
+        f"الكورسات المتاحة: {course_names}\n"
+        f"تاريخ اليوم: {now.date().isoformat()} ({AR_WEEKDAYS[now.weekday()]})\n"
+        f"الوقت الحالي: {now.strftime('%H:%M')}"
     )
 
 
@@ -132,9 +165,9 @@ async def handle_message(bot: Bot, chat_id: int, text: str) -> None:
 
     try:
         confirmation_text = await apply_action(bot, action, params)
-    except Exception:
+    except Exception as exc:
         logger.exception("فشل تنفيذ أمر الوكيل action=%s params=%s", action, params)
-        await bot.send_message(chat_id, texts.GENERIC_ERROR)
+        await bot.send_message(chat_id, _error_text_for(exc))
         return
 
     await bot.send_message(chat_id, confirmation_text)
@@ -151,9 +184,9 @@ async def handle_confirm(bot: Bot, chat_id: int, confirmed: bool) -> None:
 
     try:
         confirmation_text = await apply_action(bot, pending["action"], pending["params"])
-    except Exception:
+    except Exception as exc:
         logger.exception("فشل تنفيذ أمر الوكيل بعد التأكيد: %s", pending)
-        await bot.send_message(chat_id, texts.GENERIC_ERROR)
+        await bot.send_message(chat_id, _error_text_for(exc))
         return
 
     await bot.send_message(chat_id, confirmation_text)
@@ -198,4 +231,77 @@ async def apply_action(bot: Bot, action: str, params: dict) -> str:
         await schedule_next_send(bot)
         return texts.AGENT_RESCHEDULE_TODAY.format(time=value[:5])
 
+    if action == "create_event":
+        events = await gcal.create_events(
+            title=params["title"],
+            schedule=params["schedule"],
+            duration_minutes=int(params.get("duration_minutes") or 60),
+            repeat=params.get("repeat", "none"),
+        )
+        return _format_events_created(events)
+
+    if action == "schedule_study_block":
+        events = await gcal.create_events(
+            title=params.get("title") or "جلسة مذاكرة",
+            schedule=params["schedule"],
+            duration_minutes=int(params.get("minutes") or 60),
+            repeat="weekly",
+            linked_type="session",
+        )
+        return _format_events_created(events)
+
+    if action == "list_upcoming":
+        return await _build_upcoming_text(params.get("range") or "week")
+
+    if action == "create_goal":
+        result = await goals.create_goal(
+            title=params["title"],
+            goal_type=params["type"],
+            course_name=params.get("course_name"),
+            target_metric=params.get("target_metric"),
+        )
+        return _format_goal_created(result)
+
     raise ValueError(f"unknown action: {action}")
+
+
+def _format_events_created(events: list[dict]) -> str:
+    lines = "\n".join(
+        f"- {event['title']} — {event['start_at'].strftime('%Y-%m-%d %H:%M')}: {event['html_link']}"
+        for event in events
+    )
+    return texts.AGENT_EVENT_CREATED.format(lines=lines)
+
+
+async def _build_upcoming_text(range_key: str) -> str:
+    days = CALENDAR_RANGE_DAYS.get(range_key, 7)
+    now = datetime.now(settings.tz)
+    events = await gcal.list_events(now, now + timedelta(days=days))
+    if not events:
+        return texts.AGENT_NO_UPCOMING
+
+    lines = "\n".join(
+        f"- {event['title']} — {event['start_at'].strftime('%Y-%m-%d %H:%M')}"
+        for event in events
+    )
+    return texts.AGENT_UPCOMING_LIST.format(lines=lines)
+
+
+def _format_goal_created(result: dict) -> str:
+    goal = result["goal"]
+    text = texts.AGENT_GOAL_CREATED.format(
+        type=texts.GOAL_TYPE_LABELS[goal["type"]], title=goal["title"],
+    )
+    if result["linked_course"]:
+        text += texts.AGENT_GOAL_LINKED_COURSE.format(course=result["linked_course"]["name"])
+    elif result["course_match_ambiguous"]:
+        text += texts.AGENT_GOAL_AMBIGUOUS_COURSE
+    elif goal.get("target_metric"):
+        text += texts.AGENT_GOAL_MANUAL_TRACKING
+
+    if result["parent"]:
+        parent = result["parent"]
+        text += texts.AGENT_GOAL_PARENT_LINKED.format(
+            parent_type=texts.GOAL_TYPE_LABELS[parent["type"]], parent_title=parent["title"],
+        )
+    return text

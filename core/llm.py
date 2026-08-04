@@ -106,16 +106,8 @@ async def grade(question: str, answer_key: str, student: str) -> dict:
     return await chat(GRADE_SYSTEM, user)
 
 
-async def verify_image(image_bytes: bytes, mime_type: str, title: str, concept: str) -> dict:
-    """تحقق من صورة تطبيق عملي عبر Gemini Vision مباشرة (بدون fallback نصي)."""
-    prompt = (
-        f"هذا تطبيق الطالب لدرس {title}. "
-        f"تحقق هل ينفّذ الفكرة التالية بشكل صحيح: {concept}. "
-        'أرجع JSON فقط بهذا الشكل بالضبط: '
-        '{"verified": true|false, "feedback": "جملة أو جملتين بالعربي، بنبرة صديق مباشر"}'
-    )
+async def _call_gemini_vision(prompt: str, image_bytes: bytes, mime_type: str) -> dict:
     b64 = base64.b64encode(image_bytes).decode("ascii")
-
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
             resp = await client.post(
@@ -140,3 +132,27 @@ async def verify_image(image_bytes: bytes, mime_type: str, title: str, concept: 
     except Exception as exc:
         logger.error("فشل Gemini Vision: %s", exc)
         raise LlmError("Gemini Vision failed") from exc
+
+
+async def verify_image(image_bytes: bytes, mime_type: str, title: str, concept: str) -> dict:
+    """تحقق من صورة تطبيق عملي عبر Gemini Vision مباشرة (بدون fallback نصي)."""
+    prompt = (
+        f"هذا تطبيق الطالب لدرس {title}. "
+        f"تحقق هل ينفّذ الفكرة التالية بشكل صحيح: {concept}. "
+        'أرجع JSON فقط بهذا الشكل بالضبط: '
+        '{"verified": true|false, "feedback": "جملة أو جملتين بالعربي، بنبرة صديق مباشر"}'
+    )
+    return await _call_gemini_vision(prompt, image_bytes, mime_type)
+
+
+VISION_EXTRACT_PROMPT = (
+    "استخرج كل النص والمحتوى التعليمي من هذه الصورة (قد تكون صفحة ممسوحة ضوئياً)، "
+    "بدون تلخيص أو حذف، وحافظ على الترتيب المنطقي. "
+    'أرجع JSON فقط بهذا الشكل بالضبط: {"text": "..."}'
+)
+
+
+async def vision_extract_text(image_bytes: bytes, mime_type: str) -> str:
+    """يستخرج كل النص/المحتوى من صورة عبر Gemini Vision. يُستخدم لصور الدروس وPDF الممسوح ضوئياً."""
+    result = await _call_gemini_vision(VISION_EXTRACT_PROMPT, image_bytes, mime_type)
+    return (result.get("text") or "").strip()

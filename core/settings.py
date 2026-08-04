@@ -23,10 +23,19 @@ class Settings:
     timezone_name: str
     groq_api_key: str
     gemini_api_key: str
+    google_client_id: str | None
+    google_client_secret: str | None
+    google_refresh_token: str | None
+    google_calendar_id: str
 
     @property
     def tz(self) -> ZoneInfo:
         return ZoneInfo(self.timezone_name)
+
+    @property
+    def google_configured(self) -> bool:
+        """هل ربط تقويم Google مكتمل؟ الميزة اختيارية — بدونها البوت يشتغل عادي."""
+        return bool(self.google_client_id and self.google_client_secret and self.google_refresh_token)
 
 
 def _load() -> Settings:
@@ -50,6 +59,10 @@ def _load() -> Settings:
         timezone_name=os.getenv("TIMEZONE", "Asia/Riyadh"),
         groq_api_key=os.environ["GROQ_API_KEY"],
         gemini_api_key=os.environ["GEMINI_API_KEY"],
+        google_client_id=os.getenv("GOOGLE_CLIENT_ID") or None,
+        google_client_secret=os.getenv("GOOGLE_CLIENT_SECRET") or None,
+        google_refresh_token=os.getenv("GOOGLE_REFRESH_TOKEN") or None,
+        google_calendar_id=os.getenv("GOOGLE_CALENDAR_ID") or "primary",
     )
 
 

@@ -227,6 +227,30 @@ async def mark_job_done(job_id: int) -> None:
     )
 
 
+async def mark_job_failed(job_id: int, attempts: int, error: str) -> None:
+    """يسجّل فشل تنفيذ مهمة (attempts + last_error) بدل ترك الفشل صامتاً.
+    المهمة تبقى done=False فتُعاد المحاولة بالدورة القادمة لـ process_due_jobs."""
+    await _execute(
+        get_client().from_("scheduled_jobs").update({
+            "attempts": attempts, "last_error": error[:2000],
+        }).eq("id", job_id),
+        "mark_job_failed",
+    )
+
+
+async def delete_scheduled_jobs_for_event(calendar_event_id: int) -> None:
+    """يمسح تذكيرات حدث تقويم معيّن (تُستدعى قبل إعادة إنشائها عند التعديل، أو عند الحذف)."""
+    await _execute(
+        get_client()
+        .from_("scheduled_jobs")
+        .delete()
+        .eq("type", "reminder")
+        .eq("done", False)
+        .filter("payload->>calendar_event_id", "eq", str(calendar_event_id)),
+        "delete_scheduled_jobs_for_event",
+    )
+
+
 async def cancel_pending_jobs(job_type: str, lesson_id: int) -> None:
     """يمسح المهام المعلّقة (nudge/quiz) لدرس معيّن — تُستخدم عند تفاعل المستخدم."""
     await _execute(
@@ -383,16 +407,18 @@ async def get_analytics_log(since: date | None = None) -> list[dict]:
 
 # ---------- تقويم Google (المرحلة 5 — core/calendar.py) ----------
 
-async def list_calendar_events(since: datetime, until: datetime) -> list[dict]:
-    res = await _execute(
+async def list_calendar_events(since: datetime, until: datetime, include_deleted: bool = False) -> list[dict]:
+    query = (
         get_client()
         .from_("calendar_events")
         .select("*")
         .gte("start_at", since.isoformat())
         .lte("start_at", until.isoformat())
-        .order("start_at"),
-        "list_calendar_events",
+        .order("start_at")
     )
+    if not include_deleted:
+        query = query.is_("deleted_at", "null")
+    res = await _execute(query, "list_calendar_events")
     return res.data
 
 
@@ -405,32 +431,111 @@ async def find_calendar_event_by_lesson(lesson_id: int) -> dict | None:
         .select("*")
         .eq("linked_type", "lesson")
         .eq("linked_id", lesson_id)
+        .is_("deleted_at", "null")
         .limit(1),
         "find_calendar_event_by_lesson",
     )
     return res.data[0] if res.data else None
 
 
+async def get_calendar_event(event_id: int) -> dict | None:
+    res = await _execute(
+        get_client().from_("calendar_events").select("*").eq("id", event_id).maybe_single(),
+        "get_calendar_event",
+    )
+    return res.data
+
+
+async def find_calendar_events(
+    title_query: str, day: date | None = None, include_deleted: bool = False,
+) -> list[dict]:
+    """بحث تقريبي بالعنوان (ilike) مع تضييق اختياري ليوم معيّن — يغذّي تدفق
+    تحديد الحدث المقصود عند تعديل/حذف بالكلام الحر (core/agent.py)."""
+    query = get_client().from_("calendar_events").select("*").ilike("title", f"%{title_query}%")
+    if day is not None:
+        day_start = datetime.combine(day, datetime.min.time(), tzinfo=settings.tz)
+        query = query.gte("start_at", day_start.isoformat())
+        query = query.lt("start_at", (day_start + timedelta(days=1)).isoformat())
+    if not include_deleted:
+        query = query.is_("deleted_at", "null")
+    res = await _execute(query.order("start_at"), "find_calendar_events")
+    return res.data
+
+
+async def list_nearest_calendar_events(now: datetime, limit: int = 3) -> list[dict]:
+    """أقرب الأحداث القادمة زمنياً — تُستخدم لاقتراح بدائل لو ما لقينا تطابقاً بالبحث."""
+    res = await _execute(
+        get_client()
+        .from_("calendar_events")
+        .select("*")
+        .gte("start_at", now.isoformat())
+        .is_("deleted_at", "null")
+        .order("start_at")
+        .limit(limit),
+        "list_nearest_calendar_events",
+    )
+    return res.data
+
+
 async def create_calendar_event_row(
-    google_event_id: str,
     title: str,
     start_at: datetime,
     end_at: datetime,
     linked_type: str,
-    linked_id: int | None,
+    linked_id: int | None = None,
+    description: str | None = None,
+    location: str | None = None,
+    reminder_minutes: list[int] | None = None,
+    recurrence: str | None = None,
 ) -> dict:
+    """ينشئ صف الحدث بحالة sync_status='pending' قبل استدعاء Google — عشان لو فشل
+    الاستدعاء يبقى صف يسجّل الفشل بدل ما يختفي بصمت (core/calendar.py يحدّثه بعدها)."""
     res = await _execute(
         get_client().from_("calendar_events").insert({
-            "google_event_id": google_event_id,
+            "google_event_id": None,
             "title": title,
+            "description": description,
+            "location": location,
             "start_at": start_at.isoformat(),
             "end_at": end_at.isoformat(),
             "linked_type": linked_type,
             "linked_id": linked_id,
+            "reminder_minutes": reminder_minutes or [],
+            "recurrence": recurrence,
+            "sync_status": "pending",
         }),
         "create_calendar_event_row",
     )
     return res.data[0]
+
+
+async def update_calendar_event_row(event_id: int, fields: dict) -> dict:
+    fields = {**fields, "updated_at": datetime.now(settings.tz).isoformat()}
+    res = await _execute(
+        get_client().from_("calendar_events").update(fields).eq("id", event_id),
+        "update_calendar_event_row",
+    )
+    return res.data[0]
+
+
+async def soft_delete_calendar_event_row(event_id: int) -> None:
+    await _execute(
+        get_client()
+        .from_("calendar_events")
+        .update({
+            "deleted_at": datetime.now(settings.tz).isoformat(),
+            "sync_status": "synced", "sync_error": None,
+        })
+        .eq("id", event_id),
+        "soft_delete_calendar_event_row",
+    )
+
+
+async def restore_calendar_event_row(event_id: int) -> None:
+    await _execute(
+        get_client().from_("calendar_events").update({"deleted_at": None}).eq("id", event_id),
+        "restore_calendar_event_row",
+    )
 
 
 # ---------- الأهداف (المرحلة 5 — core/goals.py) ----------

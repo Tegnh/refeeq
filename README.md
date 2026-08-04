@@ -16,9 +16,10 @@ Google Calendar API (اختياري) · reportlab (تقارير PDF)
 ### 1. قاعدة البيانات
 
 1. أنشئ مشروعاً في [Supabase](https://supabase.com).
-2. افتح **SQL Editor** والصق محتوى `schema.sql` وشغّله. الملف آمن التكرار —
-   شغّله بعد أي تحديث للكود بدون قلق، أعمدة/جداول جديدة تُضاف بـ
-   `if not exists` والباقي ما يتأثر.
+2. افتح **SQL Editor** والصق محتوى `schema.sql` وشغّله، ثم شغّل ملفات
+   `migrations/*.sql` بالترتيب (حالياً `002_calendar.sql`). كلها آمنة التكرار —
+   شغّلها بعد أي تحديث للكود بدون قلق، أعمدة/جداول جديدة تُضاف بـ
+   `if not exists`/`add column if not exists` والباقي ما يتأثر.
 
 ### 2. متغيرات البيئة
 
@@ -34,8 +35,11 @@ Google Calendar API (اختياري) · reportlab (تقارير PDF)
 | `GROQ_API_KEY` | [console.groq.com/keys](https://console.groq.com/keys) — يستخدمه البوت أولاً للتصحيح والمحادثة الحرة |
 | `GEMINI_API_KEY` | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) — احتياطي عند فشل Groq، وأساسي لمراجعة صور التسليمات |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | اختياري (ميزة التقويم) — Google Cloud Console → Credentials، OAuth client من نوع Desktop app. التفاصيل في خطوة "تقويم Google" تحت |
-| `GOOGLE_REFRESH_TOKEN` | اختياري — يُولَّد محلياً بتشغيل `python -m scripts.google_auth` |
 | `GOOGLE_CALENDAR_ID` | اختياري، افتراضياً `primary` (تقويمك الأساسي) |
+
+رِفريش توكن الربط نفسه ما عاد متغيّر بيئة — يُحفظ بقاعدة البيانات عبر أمر
+`/link_calendar` داخل البوت (التفاصيل في خطوة "تقويم Google" تحت)، عشان تصير
+إعادة الربط ممكنة بدون تعديل env أو إعادة نشر.
 
 `.env` لا يُرفع لـ GitHub أبداً (مستثنى في `.gitignore`). `.env.example` قالب
 فاضي آمن للمشاركة — لا تحط فيه قيم حقيقية.
@@ -107,10 +111,11 @@ python -m bot.main
    ```bash
    python -m scripts.google_auth
    ```
-   بعد الموافقة يطبع السكربت `GOOGLE_REFRESH_TOKEN=...` — انسخه لـ `.env`
-   محلياً **وأيضاً** لمتغيرات البيئة على Railway (خطوة النشر تحت). من هذي
-   اللحظة البوت يجدد access token تلقائياً من الـ refresh token بلا أي
-   تدخل بشري إضافي.
+   بعد الموافقة يطبع السكربت أمراً جاهزاً بصيغة `/link_calendar <توكن>` —
+   انسخه وأرسله للبوت في تليجرام، ويُحفظ التوكن بقاعدة البيانات مباشرة (لا
+   `.env` ولا Railway ولا إعادة نشر). من هذي اللحظة البوت يجدد access token
+   تلقائياً قبل كل استدعاء. لو انتهت صلاحية الربط لاحقاً (رسالة تطلب إعادة
+   الربط)، نفس الخطوة: شغّل السكربت من جديد وأرسل التوكن الجديد بنفس الأمر.
 
 `GOOGLE_CALENDAR_ID` اختياري، اتركه فاضياً/`primary` لتقويمك الأساسي.
 
@@ -125,6 +130,7 @@ python -m bot.main
 | `/pause 3` | إيقاف التذكير اليومي 3 أيام (أي عدد) |
 | `/goals` | شجرة أهدافك (سنوي ← ربعي ← شهري) مع نسبة إنجاز كل واحد |
 | `/dashboard` | بطاقة سريعة: الكورس النشط ونسبته، الستريك، أقرب 3 أحداث تقويم، وحالة كل هدف ربعي |
+| `/link_calendar <توكن>` | ربط/إعادة ربط تقويم Google (التوكن من `python -m scripts.google_auth` — التفاصيل في خطوة "تقويم Google") |
 
 التذكير اليومي يُرسل تلقائياً في `reminder_time` (الافتراضي 07:00).
 
@@ -224,8 +230,9 @@ python -m bot.main
 2. في [Railway](https://railway.app): **New Project → Deploy from GitHub repo**.
 3. من تبويب **Variables** أضف كل متغيرات `.env` (BOT_TOKEN، SUPABASE_URL،
    SUPABASE_KEY، MY_CHAT_ID، TIMEZONE، GROQ_API_KEY، GEMINI_API_KEY، وإن
-   فعّلت التقويم: GOOGLE_CLIENT_ID، GOOGLE_CLIENT_SECRET، GOOGLE_REFRESH_TOKEN
-   اللي طلع من `scripts.google_auth` محلياً).
+   فعّلت التقويم: GOOGLE_CLIENT_ID، GOOGLE_CLIENT_SECRET). رِفريش توكن التقويم
+   لا يُضاف هنا — يُربط لاحقاً من داخل تليجرام بأمر `/link_calendar` (خطوة
+   "تقويم Google" فوق).
 4. من **Settings → Deploy → Custom Start Command** حط:
    ```
    python -m bot.main

@@ -5,6 +5,8 @@
 بدل تحليل نصوص حرة، ويسهّل إضافة أنماط جديدة بدون تعارض.
 """
 
+from datetime import datetime
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot import texts
@@ -70,6 +72,31 @@ def mentor_course_kb(course_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text=texts.BTN_COURSE_REDUCE, callback_data=f"mentor:reduce:{course_id}"),
                 InlineKeyboardButton(text=texts.BTN_COURSE_CLOSE, callback_data=f"mentor:close:{course_id}"),
             ]
+        ]
+    )
+
+
+def event_choice_kb(events: list[dict], offer_create: bool = False) -> InlineKeyboardMarkup:
+    """قائمة أحداث (صفوف calendar_events خام — start_at نص ISO) يختار المستخدم منها
+    (تطابقات متعددة، أو أقرب الأحداث كاقتراح لما ما نلقى تطابقاً). offer_create يضيف
+    زر "أنشئه جديد" (لـ update_event بدون تطابق فقط). callback_data يحمل id الحدث
+    الفعلي بالجدول — لا حالة وسيطة تُفقد لو أعاد البوت التشغيل بينهما."""
+    rows = [
+        [InlineKeyboardButton(
+            text=f"{event['title']} — {datetime.fromisoformat(event['start_at']).strftime('%Y-%m-%d %H:%M')}",
+            callback_data=f"agent:pick:{event['id']}",
+        )]
+        for event in events
+    ]
+    if offer_create:
+        rows.append([InlineKeyboardButton(text=texts.BTN_EVENT_CREATE_INSTEAD, callback_data="agent:createinstead")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def event_restore_kb(event_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=texts.BTN_EVENT_RESTORE, callback_data=f"agent:restore:{event_id}")],
         ]
     )
 

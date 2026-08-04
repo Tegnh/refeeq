@@ -171,10 +171,51 @@ CALLBACK_UNKNOWN = "ما قدرت أفهم هذا الزر (يمكن قديم أ
 # ---------- تقويم Google (core/calendar.py، أوامر الوكيل) ----------
 
 CALENDAR_NOT_CONFIGURED = "تقويم Google ما مربوط بعد. شغّل الإعداد أول (خطوات في README) ثم جرب مرة ثانية."
-CALENDAR_ERROR = "صار خطأ وأنا أتواصل مع تقويم Google. جرب مرة ثانية بعد شوي."
+CALENDAR_AUTH_ERROR = "توكن تقويم Google ما عاد صالح. أعد ربط حسابك عبر /link_calendar."
+CALENDAR_TRANSIENT_ERROR = "تعذّر الوصول لتقويم Google مؤقتاً. جرّب بعد دقيقة."
+CALENDAR_VALIDATION_ERROR_FIELD = "فيه مشكلة في {field} اللي أرسلته للتقويم — تأكد منه وجرّب مرة ثانية."
+CALENDAR_VALIDATION_ERROR_GENERIC = "فيه بيانات غير صالحة بطلب التقويم (يمكن التاريخ أو الوقت) — تأكد منها وجرّب مرة ثانية."
+CALENDAR_UNEXPECTED_ERROR = "صار خطأ غير متوقع من تقويم Google. جرّب مرة ثانية بعد شوي."
+CALENDAR_VALIDATION_FIELD_LABELS = {
+    "duration_minutes": "مدة الحدث",
+    "time": "الوقت",
+    "title": "العنوان",
+    "repeat": "التكرار",
+}
+CALENDAR_REMINDER = "⏰ تذكير: \"{title}\" بعد {minutes} دقيقة (الساعة {time})."
+
 AGENT_EVENT_CREATED = "تم! ضفت لك بالتقويم:\n{lines}"
 AGENT_NO_UPCOMING = "ما فيه أحداث قادمة في المدى اللي طلبته."
 AGENT_UPCOMING_LIST = "الأحداث القادمة:\n{lines}"
+
+# ---------- تعديل/حذف أحداث التقويم بالكلام الحر ----------
+
+AGENT_ASK_TITLE = "وش عنوان الحدث؟"
+AGENT_ASK_DATE = "أي يوم تقصد؟"
+AGENT_ASK_TIME = "الساعة كم؟"
+
+AGENT_EVENT_CHANGE_SUMMARY = "{title} — {start}"
+AGENT_CONFIRM_UPDATE_EVENT = "بدّل هذا الحدث:\n{before}\n\nإلى:\n{after}\n\nصحيح؟"
+AGENT_CONFIRM_DELETE_EVENT = "أحذف هذا الحدث؟\n{summary}"
+AGENT_EVENT_UPDATED = "تم التعديل: {summary}"
+AGENT_EVENT_DELETED = "تم الحذف: {summary}"
+AGENT_EVENT_RESTORED = "تم الاسترجاع: {summary}"
+
+AGENT_EVENT_MULTIPLE_MATCHES = "لقيت أكثر من حدث بهذا الاسم، أيهم تقصد؟"
+AGENT_EVENT_ALREADY_DELETED = "هذا الحدث محذوف أصلاً:\n{summary}\nتبي أسترجعه؟"
+AGENT_EVENT_NOT_FOUND = "ما لقيت حدث بهذا الاسم. أقرب أحداثك:\n{lines}\nتقصد أحد هذي؟"
+AGENT_EVENT_NOT_FOUND_OFFER_CREATE = "ما لقيت حدث بهذا الاسم عشان أعدّله. أقرب أحداثك:\n{lines}\nتقصد أحد هذي، أو أنشئه جديد؟"
+AGENT_EVENT_NO_EVENTS_AT_ALL = "ما عندك أي أحداث بالتقويم أصلاً."
+
+BTN_EVENT_CREATE_INSTEAD = "➕ أنشئه جديد"
+BTN_EVENT_RESTORE = "استرجعه"
+
+LINK_CALENDAR_USAGE = (
+    "أرسلها كذا: /link_calendar <التوكن>\n"
+    "احصل على التوكن بتشغيل: python -m scripts.google_auth محلياً، وابعث لي الناتج."
+)
+LINK_CALENDAR_OK = "تم! تقويم Google مربوط الحين. جرّب مثلاً: \"وش عندي هالأسبوع؟\""
+LINK_CALENDAR_ERROR = "التوكن اللي أرسلته ما اشتغل. تأكد إنك نسخته كامل من ناتج scripts.google_auth وجرّب مرة ثانية."
 
 # ---------- الأهداف (core/goals.py) ----------
 

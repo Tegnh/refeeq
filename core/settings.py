@@ -25,7 +25,6 @@ class Settings:
     gemini_api_key: str
     google_client_id: str | None
     google_client_secret: str | None
-    google_refresh_token: str | None
     google_calendar_id: str
 
     @property
@@ -33,9 +32,11 @@ class Settings:
         return ZoneInfo(self.timezone_name)
 
     @property
-    def google_configured(self) -> bool:
-        """هل ربط تقويم Google مكتمل؟ الميزة اختيارية — بدونها البوت يشتغل عادي."""
-        return bool(self.google_client_id and self.google_client_secret and self.google_refresh_token)
+    def google_app_configured(self) -> bool:
+        """هل بيانات تطبيق Google (client_id/secret) موجودة؟ لا يعني هذا وحده أن
+        الحساب مربوط فعلياً — ذلك يعتمد على وجود refresh_token في settings (core/db.py)،
+        يُفحص وقت التشغيل عبر core.calendar لأنه مخزّن بقاعدة البيانات لا في env."""
+        return bool(self.google_client_id and self.google_client_secret)
 
 
 def _load() -> Settings:
@@ -61,7 +62,6 @@ def _load() -> Settings:
         gemini_api_key=os.environ["GEMINI_API_KEY"],
         google_client_id=os.getenv("GOOGLE_CLIENT_ID") or None,
         google_client_secret=os.getenv("GOOGLE_CLIENT_SECRET") or None,
-        google_refresh_token=os.getenv("GOOGLE_REFRESH_TOKEN") or None,
         google_calendar_id=os.getenv("GOOGLE_CALENDAR_ID") or "primary",
     )
 

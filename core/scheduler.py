@@ -228,6 +228,15 @@ async def process_due_jobs(bot: Bot) -> None:
                 from core import nudge
 
                 await nudge.send_nudge(bot, job)
+            elif job["type"] == "reminder":
+                from core import calendar as gcal
+
+                await gcal.send_event_reminder(bot, job)
             await db.mark_job_done(job["id"])
-        except Exception:
+        except Exception as exc:
             logger.exception("فشل تنفيذ scheduled_job id=%s type=%s", job["id"], job.get("type"))
+            attempts = (job.get("attempts") or 0) + 1
+            try:
+                await db.mark_job_failed(job["id"], attempts, str(exc))
+            except db.DbError:
+                logger.error("تعذر تسجيل فشل scheduled_job id=%s", job["id"])

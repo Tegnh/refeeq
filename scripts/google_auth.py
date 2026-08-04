@@ -2,8 +2,9 @@
 
 يحتاج GOOGLE_CLIENT_ID و GOOGLE_CLIENT_SECRET في .env (من Google Cloud Console
 → Credentials → Create Credentials → OAuth client ID → نوع Desktop app).
-بعد ما توافق في المتصفح، يطبع GOOGLE_REFRESH_TOKEN — حطه في .env محلياً
-وفي متغيرات البيئة على Railway، والبوت يستخدمه على الخادم بلا أي تدخل لاحق.
+بعد ما توافق في المتصفح، يطبع رِفريش توكن — أرسله للبوت بأمر /link_calendar
+<التوكن> ويُحفظ بقاعدة البيانات مباشرة (لا حاجة لتعديل .env أو Railway ولا
+إعادة نشر — نفس الأمر يصلح لإعادة الربط لاحقاً لو انتهت صلاحية التوكن).
 
 الاستخدام (من جذر المشروع):
     python -m scripts.google_auth
@@ -53,8 +54,8 @@ def main() -> None:
         )
         return
 
-    logger.info("تم! أضف السطر التالي إلى .env محلياً وإلى متغيرات البيئة على Railway:")
-    print(f"\nGOOGLE_REFRESH_TOKEN={creds.refresh_token}\n")
+    logger.info("تم! أرسل هذا التوكن للبوت بأمر /link_calendar (بدون تعديل .env أو Railway):")
+    print(f"\n/link_calendar {creds.refresh_token}\n")
 
 
 if __name__ == "__main__":

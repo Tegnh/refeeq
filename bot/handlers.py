@@ -11,6 +11,7 @@ from pypdf import PdfReader
 
 from bot import keyboards, texts
 from core import agent, analytics, db, goals, ingest, llm, nudge, progress, reports
+from core import calendar as gcal
 from core.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -217,6 +218,23 @@ async def cmd_dashboard(message: Message) -> None:
     await message.answer(await reports.build_dashboard_text())
 
 
+@router.message(Command("link_calendar"))
+async def cmd_link_calendar(message: Message, command: CommandObject) -> None:
+    """يربط/يعيد ربط تقويم Google من داخل البوت: التوكن يُنسخ من ناتج
+    scripts/google_auth.py (يُشغَّل محلياً مرة) ويُحفظ بقاعدة البيانات مباشرة —
+    بدون تعديل متغيرات بيئة أو إعادة نشر."""
+    token = (command.args or "").strip()
+    if not token:
+        await message.answer(texts.LINK_CALENDAR_USAGE)
+        return
+    try:
+        await gcal.link_account(token)
+    except gcal.CalendarError:
+        await message.answer(texts.LINK_CALENDAR_ERROR)
+        return
+    await message.answer(texts.LINK_CALENDAR_OK)
+
+
 # ---------- الأزرار ----------
 # كل callback_data بصيغة "entity:action:id" (id لو موجود). كل معالج يستدعي
 # callback.answer() أول شيء عشان يوقف مؤشر التحميل فوراً، ثم يعطّل أزرار
@@ -290,6 +308,29 @@ async def cb_agent_confirm(callback: CallbackQuery) -> None:
     await callback.message.edit_reply_markup(reply_markup=None)
     confirmed = callback.data.split(":")[2] == "yes"
     await agent.handle_confirm(callback.bot, callback.message.chat.id, confirmed)
+
+
+@router.callback_query(F.data.startswith("agent:pick:"))
+async def cb_agent_pick(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=None)
+    event_id = int(callback.data.split(":")[2])
+    await agent.handle_pick(callback.bot, callback.message.chat.id, event_id)
+
+
+@router.callback_query(F.data.startswith("agent:restore:"))
+async def cb_agent_restore(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=None)
+    event_id = int(callback.data.split(":")[2])
+    await agent.handle_restore(callback.bot, callback.message.chat.id, event_id)
+
+
+@router.callback_query(F.data == "agent:createinstead")
+async def cb_agent_create_instead(callback: CallbackQuery) -> None:
+    await callback.answer()
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await agent.handle_create_instead(callback.bot, callback.message.chat.id)
 
 
 @router.callback_query(F.data == "course:approve")

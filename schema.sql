@@ -166,6 +166,20 @@ create table if not exists bot_lock (
 
 insert into bot_lock (id) values (1) on conflict do nothing;
 
+-- تاريخ المحادثة (core/agent.py): كل دور (رسالة مستخدم / رد بوت) يُحفظ هنا،
+-- ويُمرَّر آخر 10 أدوار مع كل استدعاء تصنيف نية. بدونه كان كل تصنيف يصير بمعزل
+-- عن المحادثة فيسأل البوت عن قرار اتخذه المستخدم قبل رسالة وحدة.
+create table if not exists conversation_turns (
+    id         bigint generated always as identity primary key,
+    chat_id    bigint not null,
+    role       text not null check (role in ('user', 'assistant')),
+    content    text not null,
+    created_at timestamptz not null default now()
+);
+
+create index if not exists conversation_turns_recent_idx
+    on conversation_turns (chat_id, id desc);
+
 -- خطة الكورس المعلّقة بانتظار [اعتمد/عدّل/ألغِ] (core/ingest.py): مخزّنة هنا
 -- لا بالذاكرة، عشان ما تضيع لو أعاد البوت التشغيل بعد عرض الخطة.
 create table if not exists pending_plans (

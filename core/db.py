@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 from postgrest import AsyncPostgrestClient
 from postgrest.exceptions import APIError
 
+from core import matching
 from core.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,7 @@ REQUIRED_SCHEMA: dict[str, tuple[str, ...]] = {
     "checkins": ("id", "goal_id", "date", "note", "progress_delta"),
     "bot_lock": ("id", "instance_id", "hostname", "acquired_at", "heartbeat_at"),
     "pending_plans": ("chat_id", "course_name", "lessons", "file_type", "telegram_file_id", "title", "extracted_text", "awaiting_edit"),
+    "conversation_turns": ("id", "chat_id", "role", "content", "created_at"),
 }
 
 
@@ -215,6 +217,39 @@ async def delete_pending_plan(chat_id: int) -> None:
         get_client().from_("pending_plans").delete().eq("chat_id", chat_id),
         "delete_pending_plan",
     )
+
+
+# ---------- تاريخ المحادثة (core/agent.py) ----------
+# كل دور (رسالة مستخدم أو رد بوت) يُحفظ هنا عشان تصنيف النية يشوف سياق المحادثة
+# بدل ما يصنّف كل رسالة بمعزل — السبب الحقيقي لأخطاء مثل: المستخدم يغيّر الكورس
+# النشط وبالرسالة اللي بعدها البوت يسأله "أي كورس تبي تبدأ فيه؟".
+
+CONVERSATION_CONTENT_LIMIT = 2000
+
+
+async def save_conversation_turn(chat_id: int, role: str, content: str) -> None:
+    await _execute(
+        get_client().from_("conversation_turns").insert({
+            "chat_id": chat_id,
+            "role": role,
+            "content": (content or "")[:CONVERSATION_CONTENT_LIMIT],
+        }),
+        "save_conversation_turn",
+    )
+
+
+async def get_recent_turns(chat_id: int, limit: int = 10) -> list[dict]:
+    """آخر `limit` دور بترتيب زمني تصاعدي (الأقدم أولاً) — جاهز للتمرير كسياق."""
+    res = await _execute(
+        get_client()
+        .from_("conversation_turns")
+        .select("role, content, created_at")
+        .eq("chat_id", chat_id)
+        .order("id", desc=True)
+        .limit(limit),
+        "get_recent_turns",
+    )
+    return list(reversed(res.data or []))
 
 
 # ---------- settings ----------
@@ -498,11 +533,14 @@ async def list_courses() -> list[dict]:
 
 
 async def find_courses_by_name(name: str) -> list[dict]:
-    res = await _execute(
-        get_client().from_("courses").select("*").ilike("name", f"%{name}%"),
-        "find_courses_by_name",
-    )
-    return res.data
+    """يبحث عن كورس بالاسم اللي ذكره المستخدم بكلامه الحر.
+
+    المطابقة تصير ببايثون (core/matching.py) لا بـ ilike على السيرفر: البحث الحرفي
+    كان يفشل على اختلاف بسيط بترتيب الكلمات أو كلمة الوصل ("Git and GitHub" مقابل
+    الكورس المخزّن "GitHub و Git")، وعدد الكورسات هنا صغير فجلبها كلها أرخص من
+    خسارة التطابق.
+    """
+    return matching.match_courses(name, await list_courses())
 
 
 # ---------- استيعاب الملفات كمصدر كورس (core/ingest.py) ----------

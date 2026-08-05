@@ -98,12 +98,24 @@ SUBMISSION_ERROR = "صار خطأ وأنا أراجع الملف. جرب ترس�
 # ---------- المحادثة الحرة (agent) ----------
 
 AGENT_CANCELLED = "تمام، ما سويت شيء."
-AGENT_UNDERSTOOD_FALLBACK = (
-    "ما قدرت أربط كلامك بأمر واضح.\n"
-    "أقدر أساعدك في: تغيير وقت التذكير، مدة الدراسة، إيقاف مؤقت، تبديل الكورس، أو عرض تقدمك — "
-    "أو استخدم الأوامر مباشرة: /today /stats /insights /pause.\n"
-    "ولو تبي كورس جديد، ابعث لي ملف PDF أو صورة أو نص وأبني لك خطة دروس منه."
+
+# أسئلة التوضيح لازم تُبنى من رسالة المستخدم نفسها والحقل الناقص المحدد، لا من
+# قائمة قدرات ثابتة: عُطل حقيقي كان يرد على "اريد ان اعرف مصادر الكورسات" بـ
+# "هل تريد تغيير وقت التذكير أو مدة الدراسة أو شيء آخر؟" — خيارات ما لها علاقة
+# بالسؤال. لهذا كل قالب هنا يستقبل {text} (كلام المستخدم) أو حقلاً محدداً.
+AGENT_CLARIFY_UNKNOWN = "ما ضبطت قصدك من: «{text}»\nوضّح لي بجملة وحدة وش تبيني أسوي بالضبط؟"
+AGENT_CLARIFY_UNGROUNDED = (
+    "فهمت من «{text}» إنك تبي {intent}، بس ما ذكرت التفاصيل بوضوح فما بغير شيء بالتخمين.\n"
+    "لو هذا قصدك قول لي التفاصيل، ولو تسأل سؤال بس أجاوبك عليه."
 )
+AGENT_INTENT_LABELS = {
+    "set_reminder_time": "تغيّر وقت التذكير اليومي",
+    "reschedule_today": "تغيّر وقت إرسال الدرس القادم",
+    "set_study_minutes": "تغيّر مدة الدراسة",
+    "pause": "توقف التذكير مؤقتاً",
+    "switch_course": "تبدّل الكورس النشط",
+}
+AGENT_ASK_PENDING_AGAIN = "أكمّل الإجراء المعلّق ولا ألغيه؟"
 AGENT_REMINDER_ALWAYS = "تمام، بصير أذكّرك كل يوم الساعة {time} من الحين وطالع."
 AGENT_REMINDER_ONCE = "تمام، بس المرة الجاية بذكّرك الساعة {time}."
 AGENT_STUDY_MINUTES = "تمام، حدّثت مدة الدراسة إلى {minutes} دقيقة."
@@ -153,7 +165,8 @@ LLM_QUOTA_ERROR = (
 )
 DB_SCHEMA_BROKEN = (
     "⚠️ قاعدة البيانات ناقصة جداول أو أعمدة يحتاجها البوت، فالأوامر بتفشل.\n"
-    "الحل: افتح Supabase → SQL Editor، والصق ملف migrations/003_repair.sql كامل وشغّله، "
+    "الحل: افتح Supabase → SQL Editor، والصق migrations/003_repair.sql كامل وشغّله، "
+    "ثم migrations/004_conversation_turns.sql، "
     "ثم أرسل /health للتأكد.\n"
     "\n"
     "الناقص حالياً:\n{problems}"
@@ -163,7 +176,10 @@ DB_SCHEMA_BROKEN = (
 
 HEALTH_HEADER = "🩺 فحص حالة رفيق:"
 HEALTH_DB_OK = "قاعدة البيانات: كل الجداول والأعمدة موجودة ✅"
-HEALTH_DB_BROKEN = "قاعدة البيانات: ناقصة ❌\n{problems}\n→ شغّل migrations/003_repair.sql في Supabase."
+HEALTH_DB_BROKEN = (
+    "قاعدة البيانات: ناقصة ❌\n{problems}\n"
+    "→ شغّل migrations/003_repair.sql ثم migrations/004_conversation_turns.sql في Supabase."
+)
 HEALTH_LLM = "الذكاء الاصطناعي:\n{providers}"
 HEALTH_CALENDAR_LINKED = "تقويم Google: مربوط ✅"
 HEALTH_CALENDAR_NOT_LINKED = "تقويم Google: غير مربوط (اختياري — /link_calendar)"
@@ -222,9 +238,14 @@ AGENT_UPCOMING_LIST = "الأحداث القادمة:\n{lines}"
 
 # ---------- تعديل/حذف أحداث التقويم بالكلام الحر ----------
 
-AGENT_ASK_TITLE = "وش عنوان الحدث؟"
-AGENT_ASK_DATE = "أي يوم تقصد؟"
-AGENT_ASK_TIME = "الساعة كم؟"
+# أسئلة الحقل الناقص: نسأل عن الحقل اللي فشل استخراجه بالذات، وندرج التفاصيل
+# اللي فهمناها فعلاً (العنوان) عشان السؤال يبان مرتبطاً بطلب المستخدم — بدل ما
+# نعوّض الحقل الناقص بقيمة افتراضية صامتة.
+AGENT_ASK_TITLE = "وش عنوان الحدث اللي تبيني أضيفه؟"
+AGENT_ASK_DATE = "أي يوم بالضبط تقصد؟"
+AGENT_ASK_DATE_FOR = "أي يوم بالضبط تقصد لـ«{title}»؟"
+AGENT_ASK_TIME_FOR = "الساعة كم يكون «{title}»؟"
+AGENT_ASK_UPDATE_CHANGES = "وش أعدّل بالضبط في «{summary}»؟"
 
 AGENT_EVENT_CHANGE_SUMMARY = "{title} — {start}"
 AGENT_CONFIRM_UPDATE_EVENT = "بدّل هذا الحدث:\n{before}\n\nإلى:\n{after}\n\nصحيح؟"

@@ -84,7 +84,7 @@ async def _check_weak_concepts(bot: Bot, chat_id: int) -> None:
     lessons = await db.get_lessons_with_progress(course_id)
     by_concept: dict[str, list[dict]] = {}
     for lesson in lessons:
-        prog = (lesson.get("progress") or [None])[0]
+        prog = db.lesson_progress(lesson)
         if not prog or prog.get("is_correct") is not False:
             continue
         concept = lesson.get("concept") or lesson["title"]
@@ -144,7 +144,7 @@ async def _check_stalled_course(bot: Bot, chat_id: int) -> None:
     lessons = await db.get_lessons_with_progress(course_id)
     last_activity: datetime | None = None
     for lesson in lessons:
-        prog = (lesson.get("progress") or [None])[0]
+        prog = db.lesson_progress(lesson)
         if not prog:
             continue
         for field in ("completed_at", "started_at", "skipped_at"):

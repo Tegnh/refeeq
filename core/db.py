@@ -295,9 +295,24 @@ async def get_lessons_with_progress(course_id: int) -> list[dict]:
     return res.data
 
 
+def lesson_progress(lesson: dict) -> dict | None:
+    """صف progress المضمّن داخل صف lessons — أو None لو ما فيه.
+
+    لازم يمر كل وصول للـ progress المضمّن من هنا: PostgREST يقرر شكل الرد حسب
+    نوع العلاقة، ولأن progress.lesson_id فريد (unique) يعتبرها علاقة واحد-لواحد
+    ويرجّع **كائناً** لا قائمة. الكود كان يفترض قائمة دايماً (prog[0]) فينفجر
+    بـ KeyError: 0 على بيانات حقيقية. نطبّع الشكلين هنا عشان ما يعتمد البوت على
+    تفصيلة داخلية بمحرّك PostgREST.
+    """
+    prog = lesson.get("progress")
+    if isinstance(prog, list):
+        return prog[0] if prog else None
+    return prog or None
+
+
 def lesson_status(lesson: dict) -> str:
-    prog = lesson.get("progress") or []
-    return prog[0]["status"] if prog else "pending"
+    prog = lesson_progress(lesson)
+    return prog["status"] if prog else "pending"
 
 
 async def get_next_pending_lesson(course_id: int) -> dict | None:
@@ -323,7 +338,7 @@ async def get_current_started_lesson(course_id: int) -> dict | None:
     ]
     if not started:
         return None
-    return max(started, key=lambda lesson: lesson["progress"][0]["started_at"])
+    return max(started, key=lambda lesson: (lesson_progress(lesson) or {}).get("started_at") or "")
 
 
 async def get_awaiting_quiz_lesson(course_id: int, now: datetime) -> dict | None:
@@ -331,7 +346,7 @@ async def get_awaiting_quiz_lesson(course_id: int, now: datetime) -> dict | None
     for lesson in await get_lessons_with_progress(course_id):
         if lesson_status(lesson) != "started":
             continue
-        prog = lesson["progress"][0]
+        prog = lesson_progress(lesson) or {}
         if prog.get("answer_text"):
             continue
         started_at = prog.get("started_at")

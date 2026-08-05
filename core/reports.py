@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 def _lessons_completed_in_range(lessons: list[dict], start: date, end: date) -> list[dict]:
     result = []
     for lesson in lessons:
-        prog = (lesson.get("progress") or [None])[0]
+        prog = db.lesson_progress(lesson)
         if not prog or prog.get("status") != "done":
             continue
         completed_at = prog.get("completed_at")
@@ -54,7 +54,7 @@ def _lessons_completed_in_range(lessons: list[dict], start: date, end: date) -> 
 
 def _correct_rate(lessons: list[dict]) -> tuple[int, int]:
     """يرجع (عدد الصحيح, عدد الإجابات المصححة فعلياً — يستثني تسليمات بدون تصحيح)."""
-    graded = [(lesson.get("progress") or [{}])[0].get("is_correct") for lesson in lessons]
+    graded = [(db.lesson_progress(lesson) or {}).get("is_correct") for lesson in lessons]
     graded = [g for g in graded if g is not None]
     return sum(1 for g in graded if g), len(graded)
 
@@ -62,7 +62,7 @@ def _correct_rate(lessons: list[dict]) -> tuple[int, int]:
 def _weak_concepts(lessons: list[dict]) -> list[str]:
     concepts = []
     for lesson in lessons:
-        prog = (lesson.get("progress") or [{}])[0]
+        prog = db.lesson_progress(lesson) or {}
         if prog.get("is_correct") is False:
             concepts.append(lesson.get("concept") or lesson["title"])
     return concepts
@@ -92,9 +92,9 @@ async def _courses_completed_in_range(start: date, end: date) -> list[str]:
         if not lessons or any(db.lesson_status(lesson) != "done" for lesson in lessons):
             continue
         completed_dates = [
-            datetime.fromisoformat(lesson["progress"][0]["completed_at"]).astimezone(settings.tz).date()
+            datetime.fromisoformat(prog["completed_at"]).astimezone(settings.tz).date()
             for lesson in lessons
-            if lesson.get("progress") and lesson["progress"][0].get("completed_at")
+            if (prog := db.lesson_progress(lesson)) and prog.get("completed_at")
         ]
         if completed_dates and start <= max(completed_dates) <= end:
             names.append(course["name"])
@@ -405,7 +405,7 @@ async def build_annual_report(bot: Bot) -> None:
         course_stats.append((course["name"], round(100 * done / len(lessons))))
         weak_all.extend(_weak_concepts(lessons))
         for lesson in lessons:
-            prog = (lesson.get("progress") or [None])[0]
+            prog = db.lesson_progress(lesson)
             if not prog or prog.get("status") != "done" or not prog.get("completed_at"):
                 continue
             dt = datetime.fromisoformat(prog["completed_at"]).astimezone(settings.tz)

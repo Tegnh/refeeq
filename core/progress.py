@@ -29,7 +29,7 @@ def _parse_date(ts: str) -> date:
 async def already_engaged_today(course_id: int, today: date) -> bool:
     """هل فيه درس بدأ أو خلص أو تخطّى اليوم؟ يمنع إرسال أكثر من درس باليوم."""
     for lesson in await db.get_lessons_with_progress(course_id):
-        prog = (lesson.get("progress") or [None])[0]
+        prog = db.lesson_progress(lesson)
         if not prog:
             continue
         for field in ("started_at", "completed_at", "skipped_at"):

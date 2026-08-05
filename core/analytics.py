@@ -79,7 +79,7 @@ async def week_summary(course_id: int, today: date) -> dict:
     for lesson in lessons:
         if db.lesson_status(lesson) != "done":
             continue
-        completed_at = (lesson.get("progress") or [{}])[0].get("completed_at")
+        completed_at = (db.lesson_progress(lesson) or {}).get("completed_at")
         if completed_at and date.fromisoformat(completed_at[:10]) >= since:
             done_this_week += 1
 

@@ -244,7 +244,8 @@ BTN_EVENT_RESTORE = "استرجعه"
 
 LINK_CALENDAR_USAGE = (
     "أرسلها كذا: /link_calendar <التوكن>\n"
-    "احصل على التوكن بتشغيل: python -m scripts.google_auth محلياً، وابعث لي الناتج."
+    "احصل على التوكن بتشغيل: python -m scripts.google_auth محلياً، وابعث لي الناتج.\n"
+    "لو التوكن عندك جاهز، تقدر تبعته لي الحين برسالة عادية بدون الأمر."
 )
 LINK_CALENDAR_OK = "تم! تقويم Google مربوط الحين. جرّب مثلاً: \"وش عندي هالأسبوع؟\""
 LINK_CALENDAR_ERROR = "التوكن اللي أرسلته ما اشتغل. تأكد إنك نسخته كامل من ناتج scripts.google_auth وجرّب مرة ثانية."

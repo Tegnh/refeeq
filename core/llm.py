@@ -117,7 +117,7 @@ async def _call_gemini(system: str, user: str) -> dict:
     async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
         resp = await _post_with_retry(
             client, "Gemini", GEMINI_URL,
-            params={"key": settings.gemini_api_key},
+            headers={"x-goog-api-key": settings.gemini_api_key},
             json={
                 "system_instruction": {"parts": [{"text": system}]},
                 "contents": [{"role": "user", "parts": [{"text": user}]}],
@@ -179,7 +179,7 @@ async def _call_gemini_vision(prompt: str, image_bytes: bytes, mime_type: str) -
         async with httpx.AsyncClient(timeout=_VISION_TIMEOUT) as client:
             resp = await _post_with_retry(
                 client, "Gemini Vision", GEMINI_URL,
-                params={"key": settings.gemini_api_key},
+                headers={"x-goog-api-key": settings.gemini_api_key},
                 json={
                     "contents": [{
                         "role": "user",

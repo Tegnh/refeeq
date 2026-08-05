@@ -20,6 +20,10 @@ router = Router()
 router.message.filter(F.from_user.id == settings.my_chat_id)
 router.callback_query.filter(F.from_user.id == settings.my_chat_id)
 
+# chat_id بانتظار توكن /link_calendar برسالة منفصلة (bot/handlers.py:cmd_link_calendar
+# و on_free_text) — حالة محادثة قصيرة العمر (رسالة واحدة تالية بس)، بلا حاجة لتخزين دائم.
+_awaiting_calendar_token: set[int] = set()
+
 
 def _now() -> datetime:
     return datetime.now(settings.tz)
@@ -275,6 +279,15 @@ async def cmd_health(message: Message) -> None:
     await message.answer("\n\n".join(lines))
 
 
+async def _do_link_calendar(message: Message, token: str) -> None:
+    try:
+        await gcal.link_account(token)
+    except gcal.CalendarError:
+        await message.answer(texts.LINK_CALENDAR_ERROR)
+        return
+    await message.answer(texts.LINK_CALENDAR_OK)
+
+
 @router.message(Command("link_calendar"))
 async def cmd_link_calendar(message: Message, command: CommandObject) -> None:
     """يربط/يعيد ربط تقويم Google من داخل البوت: التوكن يُنسخ من ناتج
@@ -282,14 +295,14 @@ async def cmd_link_calendar(message: Message, command: CommandObject) -> None:
     بدون تعديل متغيرات بيئة أو إعادة نشر."""
     token = (command.args or "").strip()
     if not token:
+        # وارد جداً يرسل المستخدم /link_calendar وحدها ثم يلصق التوكن برسالة
+        # تالية (خصوصاً لو ضغط Enter بالغلط بعد كتابة الأمر). بدون هذي الحالة
+        # كانت الرسالة التالية تروح لمعالج الكلام الحر ويرد "لم أفهم طلبك".
+        _awaiting_calendar_token.add(message.chat.id)
         await message.answer(texts.LINK_CALENDAR_USAGE)
         return
-    try:
-        await gcal.link_account(token)
-    except gcal.CalendarError:
-        await message.answer(texts.LINK_CALENDAR_ERROR)
-        return
-    await message.answer(texts.LINK_CALENDAR_OK)
+    _awaiting_calendar_token.discard(message.chat.id)
+    await _do_link_calendar(message, token)
 
 
 # ---------- الأزرار ----------
@@ -504,6 +517,11 @@ async def on_document(message: Message) -> None:
 
 @router.message(F.text)
 async def on_free_text(message: Message) -> None:
+    if message.chat.id in _awaiting_calendar_token:
+        _awaiting_calendar_token.discard(message.chat.id)
+        await _do_link_calendar(message, (message.text or "").strip())
+        return
+
     if progress.get_pending_survival(settings.my_chat_id) is not None:
         feedback = await progress.resolve_survival_answer(settings.my_chat_id, message.text)
         reply = f"{feedback}\n\n{texts.SURVIVAL_THANKS}" if feedback else texts.SURVIVAL_THANKS

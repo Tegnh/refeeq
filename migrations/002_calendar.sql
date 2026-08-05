@@ -27,9 +27,10 @@ create index if not exists calendar_events_active_idx
 alter table settings add column if not exists google_refresh_token text;
 
 -- scheduled_jobs: تتبّع محاولات الفشل بدل الفشل الصامت، ونوع 'reminder' الجديد
--- لتذكيرات أحداث التقويم (reminder_minutes قبل بداية الحدث).
+-- لتذكيرات أحداث التقويم (reminder_minutes قبل بداية الحدث)، وعمود event_id للأحداث.
 alter table scheduled_jobs add column if not exists attempts int not null default 0;
 alter table scheduled_jobs add column if not exists last_error text;
+alter table scheduled_jobs add column if not exists event_id bigint references calendar_events (id) on delete cascade;
 
 alter table scheduled_jobs drop constraint if exists scheduled_jobs_type_check;
 alter table scheduled_jobs add constraint scheduled_jobs_type_check

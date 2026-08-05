@@ -121,7 +121,8 @@ async def _execute_call_required(build_request) -> dict:
     """مثل _execute_call بدون ignore_statuses — النتيجة دايماً dict لأن الاستثناء
     يُرفع بدل ما يرجّع None. تستخدمها العمليات اللي لازم ترجّع بيانات الحدث."""
     result = await _execute_call(build_request)
-    assert result is not None
+    if result is None:
+        raise CalendarError("استدعاء Google رجّع فارغاً بدون خطأ")
     return result
 
 
@@ -193,6 +194,7 @@ async def _resync_reminders(row: dict) -> None:
         await db.create_scheduled_job(
             fire_at=fire_at,
             job_type="reminder",
+            event_id=row["id"],
             payload={
                 "calendar_event_id": row["id"],
                 "title": row["title"],

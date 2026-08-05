@@ -197,11 +197,14 @@ async def set_progress(lesson_id: int, fields: dict) -> None:
 
 # ---------- scheduled_jobs ----------
 
-async def create_scheduled_job(fire_at: datetime, job_type: str, payload: dict) -> dict:
+async def create_scheduled_job(
+    fire_at: datetime, job_type: str, payload: dict, event_id: int | None = None,
+) -> dict:
+    data: dict[str, object] = {"fire_at": fire_at.isoformat(), "type": job_type, "payload": payload}
+    if event_id is not None:
+        data["event_id"] = event_id
     res = await _execute(
-        get_client().from_("scheduled_jobs").insert(
-            {"fire_at": fire_at.isoformat(), "type": job_type, "payload": payload}
-        ),
+        get_client().from_("scheduled_jobs").insert(data),
         "create_scheduled_job",
     )
     return res.data[0]
@@ -238,7 +241,7 @@ async def mark_job_failed(job_id: int, attempts: int, error: str) -> None:
     )
 
 
-async def delete_scheduled_jobs_for_event(calendar_event_id: int) -> None:
+async def delete_scheduled_jobs_for_event(event_id: int) -> None:
     """يمسح تذكيرات حدث تقويم معيّن (تُستدعى قبل إعادة إنشائها عند التعديل، أو عند الحذف)."""
     await _execute(
         get_client()
@@ -246,7 +249,7 @@ async def delete_scheduled_jobs_for_event(calendar_event_id: int) -> None:
         .delete()
         .eq("type", "reminder")
         .eq("done", False)
-        .filter("payload->>calendar_event_id", "eq", str(calendar_event_id)),
+        .eq("event_id", event_id),
         "delete_scheduled_jobs_for_event",
     )
 

@@ -251,6 +251,10 @@ async def handle_message(bot: Bot, chat_id: int, text: str) -> None:
     try:
         context = await _build_context()
         result = await llm.chat(SYSTEM_PROMPT, f"{context}\n\nرسالة المستخدم: {text}")
+    except llm.LlmQuotaError:
+        logger.warning("حصة كل مزودي LLM منتهية أثناء فهم رسالة حرة")
+        await bot.send_message(chat_id, texts.LLM_QUOTA_ERROR)
+        return
     except llm.LlmError:
         logger.exception("فشل فهم الرسالة الحرة عبر LLM")
         await bot.send_message(chat_id, texts.GENERIC_ERROR)
@@ -365,6 +369,10 @@ async def _handle_pending_reply(bot: Bot, chat_id: int, text: str) -> None:
 
     try:
         result = await llm.chat(CORRECTION_SYSTEM_PROMPT, context)
+    except llm.LlmQuotaError:
+        logger.warning("حصة كل مزودي LLM منتهية أثناء تصنيف رسالة تصحيح/إلغاء")
+        await bot.send_message(chat_id, texts.LLM_QUOTA_ERROR)
+        return
     except llm.LlmError:
         logger.exception("فشل تصنيف رسالة تصحيح/إلغاء أثناء انتظار تأكيد")
         await bot.send_message(chat_id, texts.GENERIC_ERROR)

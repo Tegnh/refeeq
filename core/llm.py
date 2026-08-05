@@ -1,10 +1,17 @@
-"""واجهة LLM موحّدة: Groq أولاً، وعند أي فشل تحويل تلقائي إلى Gemini.
+"""واجهة LLM موحّدة: Groq أولاً (بموديل احتياطي)، وعند أي فشل تحويل إلى Gemini.
 
 بقية الكود يستدعي chat()/grade() فقط ولا يعرف أي مزود اشتغل فعلياً.
-verify_image() حالة خاصة: تستدعي Gemini Vision مباشرة بدون تحويل،
-لأن Groq في هذا الإعداد نصّي فقط.
+verify_image()/vision_extract_text() حالة خاصة: Gemini Vision مباشرة بدون تحويل،
+لأن مزود النص (Groq) في هذا الإعداد نصّي فقط.
+
+سياسة الفشل (مبنية على أعطال حقيقية صارت بالتشغيل):
+- 429/5xx = خطأ عابر أو حصة منتهية → إعادة محاولة مع مهلة تصاعدية، ثم المزوّد التالي.
+- لو كل المزودات فشلت بسبب الحصة تحديداً نرفع LlmQuotaError عشان الرسالة للمستخدم
+  تقول "حصة الذكاء الاصطناعي خلصت" بدل "خطأ تقني" غامض — الفرق مهم لأن الأول
+  ينحل بالانتظار/ترقية المفتاح والثاني يوحي بعطل بالبوت.
 """
 
+import asyncio
 import base64
 import json
 import logging
@@ -16,18 +23,29 @@ from core.settings import settings
 logger = logging.getLogger(__name__)
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = "llama-3.3-70b-versatile"
+GROQ_MODELS = ("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "llama-3.1-8b-instant")
 
 GEMINI_MODEL = "gemini-2.0-flash"
 GEMINI_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 )
 
-_TIMEOUT = 20.0
+_TIMEOUT = 30.0
+_VISION_TIMEOUT = 90.0  # صور/صفحات ممسوحة ضوئياً تاخذ وقتاً أطول من النص
+# 429 مستثنى عمداً: ما ننتظر حصة موديل مزحوم والمستخدم واقف ينتظر رد — ننتقل
+# فوراً للموديل/المزوّد التالي (حدود Groq لكل موديل على حدة).
+_RETRY_STATUSES = frozenset({408, 500, 502, 503, 504})
+_MAX_ATTEMPTS = 2
+_BACKOFF_SECONDS = (1.5,)
+_MAX_RETRY_AFTER_SECONDS = 5
 
 
 class LlmError(Exception):
     """فشل كل مزودي LLM المتاحين لهذا الاستدعاء."""
+
+
+class LlmQuotaError(LlmError):
+    """كل المزودين رفضوا بسبب الحصة/الحد اليومي (429) — ينحل بالانتظار أو ترقية المفتاح."""
 
 
 def _parse_json_content(raw: str, provider: str) -> dict:
@@ -38,13 +56,51 @@ def _parse_json_content(raw: str, provider: str) -> dict:
         raise LlmError(f"invalid JSON from {provider}") from exc
 
 
-async def _call_groq(system: str, user: str) -> dict:
+def _retry_delay(resp: httpx.Response, attempt: int) -> float:
+    """مهلة إعادة المحاولة: نحترم Retry-After لو أرسله المزوّد (بسقف)، وإلا تصاعدي."""
+    header = resp.headers.get("retry-after")
+    if header:
+        try:
+            return min(float(header), _MAX_RETRY_AFTER_SECONDS)
+        except ValueError:
+            pass
+    return _BACKOFF_SECONDS[min(attempt - 1, len(_BACKOFF_SECONDS) - 1)]
+
+
+async def _post_with_retry(
+    client: httpx.AsyncClient, provider: str, url: str, **kwargs
+) -> httpx.Response:
+    """POST مع إعادة محاولة للأخطاء العابرة. يرفع LlmQuotaError لو الرفض حصة (429)."""
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        resp = await client.post(url, **kwargs)
+        if resp.status_code < 400:
+            return resp
+
+        if resp.status_code == 429:
+            logger.warning("%s رجّع 429 (حصة/ازدحام): %s", provider, resp.text[:200])
+            raise LlmQuotaError(f"{provider} quota/rate limit")
+
+        if resp.status_code not in _RETRY_STATUSES or attempt == _MAX_ATTEMPTS:
+            break
+
+        delay = _retry_delay(resp, attempt)
+        logger.warning(
+            "%s رجّع %s (محاولة %d/%d) — إعادة بعد %.1fs",
+            provider, resp.status_code, attempt, _MAX_ATTEMPTS, delay,
+        )
+        await asyncio.sleep(delay)
+
+    logger.error("فشل %s نهائياً: status=%s body=%s", provider, resp.status_code, resp.text[:300])
+    raise LlmError(f"{provider} failed with status {resp.status_code}")
+
+
+async def _call_groq(system: str, user: str, model: str) -> dict:
     async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-        resp = await client.post(
-            GROQ_URL,
+        resp = await _post_with_retry(
+            client, f"Groq[{model}]", GROQ_URL,
             headers={"Authorization": f"Bearer {settings.groq_api_key}"},
             json={
-                "model": GROQ_MODEL,
+                "model": model,
                 "messages": [
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
@@ -53,15 +109,14 @@ async def _call_groq(system: str, user: str) -> dict:
                 "temperature": 0.2,
             },
         )
-        resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]
-        return _parse_json_content(content, "Groq")
+        return _parse_json_content(content, f"Groq[{model}]")
 
 
 async def _call_gemini(system: str, user: str) -> dict:
     async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-        resp = await client.post(
-            GEMINI_URL,
+        resp = await _post_with_retry(
+            client, "Gemini", GEMINI_URL,
             params={"key": settings.gemini_api_key},
             json={
                 "system_instruction": {"parts": [{"text": system}]},
@@ -69,20 +124,32 @@ async def _call_gemini(system: str, user: str) -> dict:
                 "generationConfig": {"response_mime_type": "application/json"},
             },
         )
-        resp.raise_for_status()
         content = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
         return _parse_json_content(content, "Gemini")
 
 
 async def chat(system: str, user: str) -> dict:
-    """يرجع dict مفكوك من JSON. يجرب Groq، وعند أي فشل يحوّل لـ Gemini."""
-    try:
-        return await _call_groq(system, user)
-    except Exception as exc:
-        logger.warning("فشل Groq (%s)، التحويل إلى Gemini", exc)
+    """يرجع dict مفكوك من JSON. يجرب موديلات Groq بالترتيب ثم Gemini.
+
+    يرفع LlmQuotaError لو كل الفشل كان بسبب الحصة، وإلا LlmError.
+    """
+    all_quota = True
+    for model in GROQ_MODELS:
+        try:
+            return await _call_groq(system, user, model)
+        except LlmQuotaError:
+            logger.warning("حصة Groq منتهية على الموديل %s — نجرب التالي", model)
+        except Exception as exc:
+            all_quota = False
+            logger.warning("فشل Groq[%s] (%s) — نجرب التالي", model, exc)
 
     try:
         return await _call_gemini(system, user)
+    except LlmQuotaError as exc:
+        logger.error("حصة Gemini منتهية أيضاً — كل المزودين رفضوا بسبب الحصة")
+        if all_quota:
+            raise
+        raise LlmError("all providers failed") from exc
     except Exception as exc:
         logger.error("فشل Gemini أيضاً: %s", exc)
         raise LlmError("both Groq and Gemini failed") from exc
@@ -109,9 +176,9 @@ async def grade(question: str, answer_key: str, student: str) -> dict:
 async def _call_gemini_vision(prompt: str, image_bytes: bytes, mime_type: str) -> dict:
     b64 = base64.b64encode(image_bytes).decode("ascii")
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-            resp = await client.post(
-                GEMINI_URL,
+        async with httpx.AsyncClient(timeout=_VISION_TIMEOUT) as client:
+            resp = await _post_with_retry(
+                client, "Gemini Vision", GEMINI_URL,
                 params={"key": settings.gemini_api_key},
                 json={
                     "contents": [{
@@ -124,7 +191,6 @@ async def _call_gemini_vision(prompt: str, image_bytes: bytes, mime_type: str) -
                     "generationConfig": {"response_mime_type": "application/json"},
                 },
             )
-            resp.raise_for_status()
             content = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
             return _parse_json_content(content, "Gemini Vision")
     except LlmError:
@@ -156,3 +222,26 @@ async def vision_extract_text(image_bytes: bytes, mime_type: str) -> str:
     """يستخرج كل النص/المحتوى من صورة عبر Gemini Vision. يُستخدم لصور الدروس وPDF الممسوح ضوئياً."""
     result = await _call_gemini_vision(VISION_EXTRACT_PROMPT, image_bytes, mime_type)
     return (result.get("text") or "").strip()
+
+
+async def probe_providers() -> dict[str, str]:
+    """فحص سريع لحالة المزودين (يستخدمه أمر /health) — يرجع {اسم المزود: الحالة}."""
+    status: dict[str, str] = {}
+
+    try:
+        await _call_groq("Reply with JSON only.", 'Return {"ok": 1}', GROQ_MODELS[0])
+        status["Groq"] = "شغّال ✅"
+    except LlmQuotaError:
+        status["Groq"] = "الحصة منتهية ⚠️"
+    except Exception as exc:
+        status["Groq"] = f"معطّل ❌ ({type(exc).__name__})"
+
+    try:
+        await _call_gemini("Reply with JSON only.", 'Return {"ok": 1}')
+        status["Gemini"] = "شغّال ✅"
+    except LlmQuotaError:
+        status["Gemini"] = "الحصة منتهية ⚠️"
+    except Exception as exc:
+        status["Gemini"] = f"معطّل ❌ ({type(exc).__name__})"
+
+    return status

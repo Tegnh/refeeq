@@ -10,7 +10,7 @@ from aiogram.types import CallbackQuery, ErrorEvent, Message
 from pypdf import PdfReader
 
 from bot import keyboards, texts
-from core import agent, analytics, db, goals, ingest, llm, nudge, progress, reports
+from core import agent, analytics, db, goals, ingest, llm, lock, nudge, progress, reports
 from core import calendar as gcal
 from core.settings import settings
 
@@ -52,11 +52,19 @@ async def send_today_lesson(bot: Bot, chat_id: int) -> None:
         return
 
     streak_row = await db.get_streak_row()
+    # كورسات الملفات (core/ingest.py) بلا روابط — نعرض فكرة الدرس بدل سطر رابط فاضي.
+    if lesson.get("url"):
+        extra = texts.LESSON_LINK_LINE.format(url=lesson["url"])
+    elif lesson.get("concept"):
+        extra = texts.LESSON_CONCEPT_LINE.format(concept=lesson["concept"])
+    else:
+        extra = ""
+
     text = texts.DAILY_LESSON.format(
         lesson_no=lesson["lesson_no"],
         title=lesson["title"],
         minutes=lesson["minutes"],
-        url=lesson["url"],
+        extra=extra,
         streak=db.effective_streak(streak_row, today),
     )
     await bot.send_message(chat_id, text, reply_markup=keyboards.lesson_kb(lesson["id"]))
@@ -145,6 +153,10 @@ async def _handle_submission(message: Message, lesson: dict, is_photo: bool) -> 
             result = await llm.grade(lesson["check_question"], lesson["answer_key"], text)
             verified = bool(result.get("is_correct"))
             feedback = result.get("feedback") or texts.GENERIC_ERROR
+    except llm.LlmQuotaError:
+        logger.warning("حصة LLM منتهية أثناء مراجعة تسليم لدرس id=%s", lesson["id"])
+        await message.answer(texts.LLM_QUOTA_ERROR)
+        return
     except llm.LlmError:
         logger.exception("فشل مراجعة التسليم لدرس id=%s", lesson["id"])
         await message.answer(texts.SUBMISSION_ERROR)
@@ -216,6 +228,51 @@ async def cmd_goals(message: Message) -> None:
 @router.message(Command("dashboard"))
 async def cmd_dashboard(message: Message) -> None:
     await message.answer(await reports.build_dashboard_text())
+
+
+@router.message(Command("health"))
+async def cmd_health(message: Message) -> None:
+    """فحص ذاتي: السكيما، مزودو LLM، ربط التقويم، الكورس النشط، وقفل النسخة الواحدة.
+
+    وُجد بعد عطل حقيقي ضاع فيه وقت طويل: كل الأوامر كانت ترد "خطأ تقني" والسبب
+    الحقيقي (جداول ناقصة بقاعدة البيانات) ما كان ظاهراً إلا باللوق.
+    """
+    lines = [texts.HEALTH_HEADER, ""]
+
+    problems = await db.check_schema()
+    if problems:
+        detail = "\n".join(f"  - {problem}" for problem in problems[:12])
+        lines.append(texts.HEALTH_DB_BROKEN.format(problems=detail))
+    else:
+        lines.append(texts.HEALTH_DB_OK)
+
+    if not problems:
+        settings_row = await db.get_settings_row()
+        course_id = settings_row.get("active_course_id")
+        if course_id:
+            course = await db.get_course(course_id)
+            lessons = await db.get_lessons_with_progress(course_id)
+            done = sum(1 for lesson in lessons if db.lesson_status(lesson) == "done")
+            lines.append(texts.HEALTH_COURSE.format(course=course["name"], done=done, total=len(lessons)))
+        else:
+            lines.append(texts.HEALTH_NO_COURSE)
+        lines.append(
+            texts.HEALTH_CALENDAR_LINKED if settings_row.get("google_refresh_token")
+            else texts.HEALTH_CALENDAR_NOT_LINKED
+        )
+
+    providers = await llm.probe_providers()
+    lines.append(texts.HEALTH_LLM.format(
+        providers="\n".join(f"  - {name}: {state}" for name, state in providers.items()),
+    ))
+
+    instance = lock.current
+    lines.append(texts.HEALTH_INSTANCE.format(
+        instance=instance.instance_id if instance else "—",
+        lock="فعّال ✅" if instance and instance.held else "معطّل ⚠️",
+    ))
+
+    await message.answer("\n\n".join(lines))
 
 
 @router.message(Command("link_calendar"))
@@ -342,7 +399,9 @@ async def cb_course_approve(callback: CallbackQuery) -> None:
     try:
         result = await ingest.approve_plan(chat_id)
     except db.DbError:
-        await callback.message.answer(texts.INGEST_APPROVE_ERROR)
+        # الخطة رجعت معلّقة داخل ingest — نرجّع الأزرار كمان عشان يقدر يعيد
+        # المحاولة فعلاً (كانت تُشال بأول ضغطة فيعلق المستخدم بلا مخرج).
+        await callback.message.answer(texts.INGEST_APPROVE_ERROR, reply_markup=keyboards.course_plan_kb())
         return
 
     if result is None:
@@ -371,7 +430,7 @@ async def cb_course_cancel(callback: CallbackQuery) -> None:
     await callback.message.edit_reply_markup(reply_markup=None)
     chat_id = callback.message.chat.id
 
-    if ingest.cancel_plan(chat_id):
+    if await ingest.cancel_plan(chat_id):
         await callback.message.answer(texts.INGEST_CANCELLED)
     else:
         await callback.message.answer(texts.INGEST_NO_PENDING)
@@ -459,9 +518,9 @@ async def on_free_text(message: Message) -> None:
         await _handle_quiz_answer(message, lesson)
         return
 
-    if ingest.is_awaiting_edit(message.chat.id):
+    if await ingest.is_awaiting_edit(message.chat.id):
         summary = await ingest.apply_edit(message.chat.id, message.text)
-        markup = keyboards.course_plan_kb() if ingest.has_pending_plan(message.chat.id) else None
+        markup = keyboards.course_plan_kb() if await ingest.has_pending_plan(message.chat.id) else None
         await message.answer(summary, reply_markup=markup)
         return
 
@@ -470,15 +529,33 @@ async def on_free_text(message: Message) -> None:
 
 # ---------- الأخطاء ----------
 
+def _error_message(exc: Exception) -> str:
+    """رسالة تشرح السبب الحقيقي بدل "خطأ تقني" لكل شيء.
+
+    أهم حالة: DbError مع مشاكل سكيما معروفة من الإقلاع — يعني الحل إجراء إداري
+    (تشغيل ملف الترقية) مو "جرّب مرة ثانية".
+    """
+    if isinstance(exc, llm.LlmQuotaError):
+        return texts.LLM_QUOTA_ERROR
+    if isinstance(exc, db.DbError):
+        if db.schema_problems:
+            problems = "\n".join(f"  - {problem}" for problem in db.schema_problems[:8])
+            return texts.DB_SCHEMA_BROKEN.format(problems=problems)
+        return texts.GENERIC_ERROR_WITH_DETAIL.format(detail=f"DB/{exc}")
+    return texts.GENERIC_ERROR_WITH_DETAIL.format(detail=type(exc).__name__)
+
+
 @router.errors()
 async def on_error(event: ErrorEvent) -> None:
     logger.exception("خطأ غير معالج أثناء التعامل مع تحديث", exc_info=event.exception)
+    text = _error_message(event.exception)
     try:
         update = event.update
         if update.message:
-            await update.message.answer(texts.GENERIC_ERROR)
+            await update.message.answer(text)
         elif update.callback_query:
             await update.callback_query.answer()
-            await update.callback_query.message.answer(texts.GENERIC_ERROR)
+            if update.callback_query.message:
+                await update.callback_query.message.answer(text)
     except Exception:
         logger.exception("فشل إبلاغ المستخدم بالخطأ")

@@ -4,9 +4,11 @@
 1) handle_file() يستخرج نص الملف (pypdf لـ PDF، Gemini Vision لصورة أو PDF ممسوح
    ضوئياً، قراءة مباشرة لـ md/txt)، يولّد خطة عبر LLM ويعرضها بأزرار
    [اعتمد الخطة ✅] [عدّل] [ألغِ].
-2) الخطة المعروضة تُخزّن بالذاكرة بانتظار قرار المستخدم (نفس منطق
-   core.agent._pending و core.progress._pending_survival — حالة محادثة
-   قصيرة العمر، فقدانها عند إعادة التشغيل نادر وبلا ضرر حقيقي).
+2) الخطة المعروضة تُخزّن في جدول pending_plans (مع كاش بالذاكرة) بانتظار قرار
+   المستخدم. عكس بقية حالات المحادثة القصيرة (core.agent._pending و
+   core.progress._pending_survival) هذي تستاهل تخزيناً دائماً: بينها وبين
+   قرار المستخدم يمر توليد LLM طويل وممكن دقائق، وفقدانها يعني إعادة رفع
+   الملف وإعادة التوليد من الصفر — وهذا صار فعلياً بالتشغيل.
 3) approve_plan() ينشئ الكورس والدروس ويجعله النشط ويربط الملف في sources.
    apply_edit() يعيد التوليد بملاحظة المستخدم. cancel_plan() يمسح الخطة المعلّقة.
 """
@@ -27,9 +29,60 @@ MIN_LESSONS = 10
 MAX_LESSONS = 30
 MAX_CONTENT_CHARS = 60_000
 
-# chat_id -> {"course_name", "lessons", "file_type", "telegram_file_id", "title", "extracted_text"}
+# كاش بالذاكرة فوق جدول pending_plans (المصدر الدائم). قبل كذا كانت الخطة بالذاكرة
+# فقط، فأي إعادة تشغيل بين عرض الخطة وضغط [اعتمد الخطة] تضيّعها ويرد البوت
+# "ما عندي خطة كورس بانتظار قرارك" — وهذا صار فعلياً بالتشغيل.
+# chat_id -> {"course_name", "lessons", "file_type", "telegram_file_id", "title",
+#             "extracted_text", "awaiting_edit"}
 _pending: dict[int, dict] = {}
-_awaiting_edit: set[int] = set()
+
+
+async def _load_plan(chat_id: int) -> dict | None:
+    """الخطة المعلّقة من الكاش، وإلا من قاعدة البيانات (بعد إعادة تشغيل مثلاً)."""
+    if chat_id in _pending:
+        return _pending[chat_id]
+
+    try:
+        row = await db.get_pending_plan(chat_id)
+    except db.DbError:
+        logger.warning("تعذّر قراءة الخطة المعلّقة من قاعدة البيانات")
+        return None
+
+    if row is None:
+        return None
+
+    plan = {
+        "course_name": row["course_name"],
+        "lessons": row["lessons"],
+        "file_type": row.get("file_type"),
+        "telegram_file_id": row.get("telegram_file_id"),
+        "title": row.get("title"),
+        "extracted_text": row.get("extracted_text"),
+        "awaiting_edit": bool(row.get("awaiting_edit")),
+    }
+    _pending[chat_id] = plan
+    return plan
+
+
+async def _store_plan(chat_id: int, plan: dict) -> None:
+    """يحفظ الخطة بالكاش والقاعدة. فشل القاعدة ما يوقف التدفق — الكاش يكفي للجلسة الحالية."""
+    _pending[chat_id] = plan
+    try:
+        await db.save_pending_plan(chat_id, plan)
+    except db.DbError:
+        logger.warning("تعذّر حفظ الخطة المعلّقة — بتضيع لو أعاد البوت التشغيل قبل الاعتماد")
+
+
+async def _forget_plan(chat_id: int) -> dict | None:
+    """يمسح الخطة المعلّقة من الكاش والقاعدة ويرجّعها (أو None لو ما فيه)."""
+    plan = await _load_plan(chat_id)
+    _pending.pop(chat_id, None)
+    try:
+        await db.delete_pending_plan(chat_id)
+    except db.DbError:
+        logger.warning("تعذّر مسح الخطة المعلّقة من قاعدة البيانات")
+    return plan
+
 
 PLAN_SYSTEM = (
     "أنت مساعد يحوّل محتوى ملف تعليمي إلى خطة كورس مقسّمة لدروس يومية قصيرة. "
@@ -133,6 +186,10 @@ async def handle_file(message: Message, is_photo: bool) -> None:
             buf = io.BytesIO()
             await message.bot.download_file(file.file_path, destination=buf)
             extracted = await _extract_text(file_type, buf.getvalue())
+    except llm.LlmQuotaError:
+        logger.warning("حصة LLM منتهية أثناء استخراج محتوى الملف")
+        await message.answer(texts.LLM_QUOTA_ERROR)
+        return
     except llm.LlmError:
         logger.exception("فشل استخراج محتوى الملف عبر LLM")
         await message.answer(texts.INGEST_ERROR)
@@ -148,6 +205,10 @@ async def handle_file(message: Message, is_photo: bool) -> None:
 
     try:
         plan = await _generate_plan(extracted)
+    except llm.LlmQuotaError:
+        logger.warning("حصة LLM منتهية أثناء توليد خطة الكورس")
+        await message.answer(texts.LLM_QUOTA_ERROR)
+        return
     except llm.LlmError:
         logger.exception("فشل توليد خطة الكورس من الملف")
         await message.answer(texts.INGEST_ERROR)
@@ -157,44 +218,52 @@ async def handle_file(message: Message, is_photo: bool) -> None:
         await message.answer(texts.INGEST_EMPTY_PLAN)
         return
 
-    _pending[chat_id] = {
+    await _store_plan(chat_id, {
         "course_name": plan.get("course_name") or title,
         "lessons": plan["lessons"],
         "file_type": file_type,
         "telegram_file_id": file_id,
         "title": title,
         "extracted_text": extracted,
-    }
-    _awaiting_edit.discard(chat_id)
+        "awaiting_edit": False,
+    })
 
     await message.answer(_format_plan_summary(plan), reply_markup=keyboards.course_plan_kb())
 
 
-def has_pending_plan(chat_id: int) -> bool:
-    return chat_id in _pending
+async def has_pending_plan(chat_id: int) -> bool:
+    return await _load_plan(chat_id) is not None
 
 
-def is_awaiting_edit(chat_id: int) -> bool:
-    return chat_id in _awaiting_edit
+async def is_awaiting_edit(chat_id: int) -> bool:
+    plan = await _load_plan(chat_id)
+    return bool(plan and plan.get("awaiting_edit"))
 
 
 async def request_edit(chat_id: int) -> bool:
     """يُستدعى عند ضغط [عدّل]. يرجع False لو ما فيه خطة معلّقة أصلاً."""
-    if chat_id not in _pending:
+    plan = await _load_plan(chat_id)
+    if plan is None:
         return False
-    _awaiting_edit.add(chat_id)
+    plan["awaiting_edit"] = True
+    await _store_plan(chat_id, plan)
     return True
 
 
 async def apply_edit(chat_id: int, note: str) -> str:
     """يُستدعى برسالة المستخدم النصية بعد [عدّل]. يرجع نص الملخص الجديد أو رسالة خطأ."""
-    pending = _pending.get(chat_id)
-    _awaiting_edit.discard(chat_id)
+    pending = await _load_plan(chat_id)
     if pending is None:
         return texts.INGEST_NO_PENDING
 
+    pending["awaiting_edit"] = False
+    await _store_plan(chat_id, pending)
+
     try:
         plan = await _generate_plan(pending["extracted_text"], note=note)
+    except llm.LlmQuotaError:
+        logger.warning("حصة LLM منتهية أثناء إعادة توليد الخطة")
+        return texts.LLM_QUOTA_ERROR
     except llm.LlmError:
         logger.exception("فشل إعادة توليد خطة الكورس بعد التعديل")
         return texts.INGEST_ERROR
@@ -204,27 +273,27 @@ async def apply_edit(chat_id: int, note: str) -> str:
 
     pending["course_name"] = plan.get("course_name") or pending["course_name"]
     pending["lessons"] = plan["lessons"]
+    await _store_plan(chat_id, pending)
     return _format_plan_summary(plan)
 
 
-def cancel_plan(chat_id: int) -> bool:
-    _awaiting_edit.discard(chat_id)
-    return _pending.pop(chat_id, None) is not None
+async def cancel_plan(chat_id: int) -> bool:
+    return await _forget_plan(chat_id) is not None
 
 
 async def approve_plan(chat_id: int) -> dict | None:
     """ينشئ الكورس والدروس فعلياً ويجعله النشط. يرجع {"name", "count"} أو None لو ما فيه خطة.
 
-    يرفع db.DbError لو فشل الحفظ (مثلاً اسم كورس مكرر) — والخطة تُستعاد في
-    _pending عشان المستخدم يقدر يعدّل الاسم أو يعيد المحاولة بدل ما تضيع.
+    يرفع db.DbError لو فشل الحفظ — والخطة تُستعاد كخطة معلّقة عشان المستخدم يقدر
+    يعيد المحاولة بدل ما تضيع. اسم مكرر ما يعتبر فشلاً: db.create_course_unique
+    يضيف رقماً للاسم بدل ما يوقف الإنشاء.
     """
-    pending = _pending.pop(chat_id, None)
-    _awaiting_edit.discard(chat_id)
+    pending = await _forget_plan(chat_id)
     if pending is None:
         return None
 
     try:
-        course = await db.create_course(pending["course_name"])
+        course = await db.create_course_unique(pending["course_name"])
         lessons_payload = [
             {
                 "course_id": course["id"],
@@ -241,6 +310,14 @@ async def approve_plan(chat_id: int) -> dict | None:
         await db.upsert_lessons(lessons_payload)
         lessons = await db.get_lessons_with_progress(course["id"])
         await db.init_progress([lesson["id"] for lesson in lessons])
+        await db.update_settings({"active_course_id": course["id"]})
+    except db.DbError:
+        await _store_plan(chat_id, pending)
+        raise
+
+    # حفظ نص المصدر إضافة مفيدة (ذاكرة الكورس) لكنها مو شرط لنجاح الإنشاء —
+    # فشلها ما يلغي كورساً أُنشئ فعلاً وصار نشطاً.
+    try:
         await db.create_source(
             course_id=course["id"],
             file_type=pending["file_type"],
@@ -248,9 +325,7 @@ async def approve_plan(chat_id: int) -> dict | None:
             title=pending.get("title"),
             extracted_text=pending.get("extracted_text"),
         )
-        await db.update_settings({"active_course_id": course["id"]})
     except db.DbError:
-        _pending[chat_id] = pending
-        raise
+        logger.warning("تعذّر حفظ مصدر الكورس id=%s (الكورس نفسه أُنشئ بنجاح)", course["id"])
 
     return {"name": course["name"], "count": len(lessons_payload)}

@@ -153,3 +153,30 @@ create table if not exists checkins (
     note           text,
     progress_delta numeric not null default 0
 );
+
+-- قفل "نسخة واحدة فقط" (core/lock.py): يمنع تشغيل نسختين بنفس التوكن — سببه
+-- الحقيقي تعارض getUpdates عند تليجرام وردود مكررة بنفس المحادثة.
+create table if not exists bot_lock (
+    id           int primary key default 1 check (id = 1),
+    instance_id  text,
+    hostname     text,
+    acquired_at  timestamptz,
+    heartbeat_at timestamptz
+);
+
+insert into bot_lock (id) values (1) on conflict do nothing;
+
+-- خطة الكورس المعلّقة بانتظار [اعتمد/عدّل/ألغِ] (core/ingest.py): مخزّنة هنا
+-- لا بالذاكرة، عشان ما تضيع لو أعاد البوت التشغيل بعد عرض الخطة.
+create table if not exists pending_plans (
+    chat_id          bigint primary key,
+    course_name      text not null,
+    lessons          jsonb not null,
+    file_type        text,
+    telegram_file_id text,
+    title            text,
+    extracted_text   text,
+    awaiting_edit    boolean not null default false,
+    created_at       timestamptz not null default now(),
+    updated_at       timestamptz not null default now()
+);

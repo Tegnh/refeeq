@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 
 _client: AsyncPostgrestClient | None = None
 
+# يُملأ مرة عند الإقلاع من check_schema() — أي جدول/عمود ناقص يُسجَّل هنا، عشان
+# رسالة الخطأ للمستخدم تقول السبب الحقيقي بدل "خطأ تقني" غامض (bot/handlers.py).
+schema_problems: list[str] = []
+
 
 class DbError(Exception):
     """فشل استدعاء لقاعدة البيانات (التفاصيل في اللوق)."""
@@ -49,6 +53,168 @@ async def _execute(query, op: str):
     except Exception as exc:
         logger.error("خطأ اتصال في العملية %s: %s", op, exc)
         raise DbError(op) from exc
+
+
+# ---------- فحص السكيما عند الإقلاع ----------
+# كل جدول مع الأعمدة اللي يعتمد عليها الكود فعلاً. الفحص يستعلم عنها صراحة، فأي
+# عمود ناقص يظهر كخطأ 42703 بدل ما ينفجر لاحقاً وسط محادثة المستخدم.
+
+REQUIRED_SCHEMA: dict[str, tuple[str, ...]] = {
+    "settings": (
+        "id", "reminder_time", "study_minutes", "paused_until",
+        "active_course_id", "tomorrow_override_time", "google_refresh_token",
+    ),
+    "streaks": ("id", "current_streak", "longest_streak", "last_active_date"),
+    "courses": ("id", "name", "active"),
+    "lessons": ("id", "course_id", "lesson_no", "title", "url", "minutes", "concept", "check_question", "answer_key"),
+    "progress": (
+        "lesson_id", "status", "sent_at", "started_at", "completed_at",
+        "skipped_at", "answer_text", "is_correct", "skip_reason",
+    ),
+    "scheduled_jobs": ("id", "fire_at", "type", "payload", "done", "attempts", "last_error", "event_id"),
+    "submissions": ("id", "lesson_id", "file_type", "telegram_file_id", "extracted_text", "is_verified", "feedback"),
+    "analytics_log": ("id", "date", "started_without_nudge", "response_minutes", "skip_reason", "is_survival_day"),
+    "sources": ("id", "course_id", "file_type", "telegram_file_id", "title", "extracted_text"),
+    "calendar_events": (
+        "id", "google_event_id", "title", "start_at", "end_at", "linked_type", "linked_id",
+        "description", "location", "reminder_minutes", "recurrence", "deleted_at",
+        "sync_status", "sync_error", "updated_at",
+    ),
+    "goals": ("id", "title", "type", "period_start", "period_end", "status", "parent_goal_id", "target_metric", "current_value"),
+    "goal_links": ("id", "goal_id", "linked_type", "linked_id"),
+    "checkins": ("id", "goal_id", "date", "note", "progress_delta"),
+    "bot_lock": ("id", "instance_id", "hostname", "acquired_at", "heartbeat_at"),
+    "pending_plans": ("chat_id", "course_name", "lessons", "file_type", "telegram_file_id", "title", "extracted_text", "awaiting_edit"),
+}
+
+
+async def check_schema() -> list[str]:
+    """يفحص وجود كل جدول/عمود يحتاجه الكود. يرجع قائمة المشاكل (فاضية = سليم).
+
+    تُستدعى مرة عند الإقلاع (bot/main.py) وعند /health. النتيجة تُخزَّن في
+    schema_problems عشان معالج الأخطاء يفرّق بين "قاعدة بيانات ناقصة" و"خطأ عابر".
+    """
+    problems: list[str] = []
+    for table, columns in REQUIRED_SCHEMA.items():
+        try:
+            await get_client().from_(table).select(",".join(columns)).limit(1).execute()
+        except APIError as exc:
+            message = exc.message or str(exc)
+            problems.append(f"{table}: {message}")
+        except Exception as exc:  # مشكلة اتصال — نوقف الفحص، مو خطأ سكيما
+            logger.error("تعذّر فحص السكيما (مشكلة اتصال): %s", exc)
+            return [f"connection: {exc}"]
+
+    schema_problems.clear()
+    schema_problems.extend(problems)
+    if problems:
+        logger.error("سكيما قاعدة البيانات ناقصة (%d مشكلة): %s", len(problems), " | ".join(problems))
+    else:
+        logger.info("فحص السكيما: كل الجداول والأعمدة المطلوبة موجودة")
+    return problems
+
+
+# ---------- قفل النسخة الواحدة (core/lock.py) ----------
+
+async def get_bot_lock() -> dict | None:
+    res = await _execute(
+        get_client().from_("bot_lock").select("*").eq("id", 1).maybe_single(),
+        "get_bot_lock",
+    )
+    return res.data if res else None
+
+
+async def create_bot_lock_row(instance_id: str, hostname: str, now: datetime) -> None:
+    """ينشئ صف القفل (id=1) ويأخذه — للحالة النادرة اللي فيها الجدول موجود بلا صف."""
+    await _execute(
+        get_client().from_("bot_lock").upsert({
+            "id": 1,
+            "instance_id": instance_id,
+            "hostname": hostname,
+            "acquired_at": now.isoformat(),
+            "heartbeat_at": now.isoformat(),
+        }, on_conflict="id"),
+        "create_bot_lock_row",
+    )
+
+
+async def take_bot_lock(
+    instance_id: str, hostname: str, previous_instance_id: str | None, now: datetime,
+) -> bool:
+    """يحاول أخذ القفل بشرط أن يكون حامله لسا هو previous_instance_id (أو فاضياً).
+
+    الشرط جزء من جملة UPDATE واحدة، فلو حاولت نسختان بنفس اللحظة وحدة بس تنجح.
+    """
+    query = get_client().from_("bot_lock").update({
+        "instance_id": instance_id,
+        "hostname": hostname,
+        "acquired_at": now.isoformat(),
+        "heartbeat_at": now.isoformat(),
+    }).eq("id", 1)
+    query = (
+        query.is_("instance_id", "null") if previous_instance_id is None
+        else query.eq("instance_id", previous_instance_id)
+    )
+    res = await _execute(query, "take_bot_lock")
+    return bool(res.data)
+
+
+async def heartbeat_bot_lock(instance_id: str, now: datetime) -> bool:
+    """يجدّد نبضة القفل. False معناها نسخة ثانية سحبت القفل — النسخة الحالية لازم تتوقف."""
+    res = await _execute(
+        get_client().from_("bot_lock")
+        .update({"heartbeat_at": now.isoformat()})
+        .eq("id", 1)
+        .eq("instance_id", instance_id),
+        "heartbeat_bot_lock",
+    )
+    return bool(res.data)
+
+
+async def release_bot_lock(instance_id: str) -> None:
+    """يحرّر القفل عند الإغلاق النظيف عشان النسخة الجاية تبدأ فوراً بلا انتظار المهلة."""
+    await _execute(
+        get_client().from_("bot_lock")
+        .update({"instance_id": None, "hostname": None, "heartbeat_at": None})
+        .eq("id", 1)
+        .eq("instance_id", instance_id),
+        "release_bot_lock",
+    )
+
+
+# ---------- خطط الكورسات المعلّقة (core/ingest.py) ----------
+
+async def save_pending_plan(chat_id: int, plan: dict) -> None:
+    payload = {
+        "chat_id": chat_id,
+        "course_name": plan["course_name"],
+        "lessons": plan["lessons"],
+        "file_type": plan.get("file_type"),
+        "telegram_file_id": plan.get("telegram_file_id"),
+        "title": plan.get("title"),
+        "extracted_text": plan.get("extracted_text"),
+        "awaiting_edit": plan.get("awaiting_edit", False),
+        "updated_at": datetime.now(settings.tz).isoformat(),
+    }
+    await _execute(
+        get_client().from_("pending_plans").upsert(payload, on_conflict="chat_id"),
+        "save_pending_plan",
+    )
+
+
+async def get_pending_plan(chat_id: int) -> dict | None:
+    res = await _execute(
+        get_client().from_("pending_plans").select("*").eq("chat_id", chat_id).maybe_single(),
+        "get_pending_plan",
+    )
+    return res.data if res else None
+
+
+async def delete_pending_plan(chat_id: int) -> None:
+    await _execute(
+        get_client().from_("pending_plans").delete().eq("chat_id", chat_id),
+        "delete_pending_plan",
+    )
 
 
 # ---------- settings ----------
@@ -340,6 +506,21 @@ async def create_course(name: str) -> dict:
         "create_course",
     )
     return res.data[0]
+
+
+async def create_course_unique(name: str) -> dict:
+    """مثل create_course لكن يتفادى تصادم الاسم المكرر بإضافة رقم ("الاسم (2)").
+
+    اسم الكورس يجي من LLM، فتكراره وارد جداً لما يرفع المستخدم ملفاً عن نفس
+    الموضوع مرتين — ما يستاهل يوقف إنشاء الكورس كله برسالة خطأ.
+    """
+    taken = {course["name"] for course in await list_courses()}
+    candidate = name
+    suffix = 2
+    while candidate in taken:
+        candidate = f"{name} ({suffix})"
+        suffix += 1
+    return await create_course(candidate)
 
 
 async def create_source(
